@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "overrides": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "doc_id": {
+            "type": "string"
+          },
+          "source_doc_id": {
+            "type": "string"
+          },
+          "excerpt": {
+            "type": "string",
+            "minLength": 1
+          },
+          "metadata": {
+            "type": "object"
+          },
+          "version_id": {
+            "type": "string"
+          },
+          "version_status": {
+            "enum": [
+              "current_effective",
+              "superseded",
+              "draft_or_preprint",
+              "erratum_or_corrigendum",
+              "companion_supplement",
+              "background_only",
+              "ambiguous_version"
+            ]
+          },
+          "aliases": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "doc_id",
+          "excerpt"
+        ]
+      },
+      "minItems": 1
+    }
+  },
+  "required": [
+    "overrides"
+  ]
+}

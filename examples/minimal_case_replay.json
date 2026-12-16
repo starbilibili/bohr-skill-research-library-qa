@@ -1,0 +1,165 @@
+{
+  "answers": [
+    {
+      "question_id": "Q1",
+      "question": "现行阈值和校准表读数分别是多少？",
+      "answer_status": "answered_grounded",
+      "uncertainty_level": "L1_actionable",
+      "confidence": "high",
+      "actionable_boundary": {
+        "can_proceed": "可用现行阈值核对 A 读数。"
+      },
+      "statements": [
+        {
+          "id": "S1",
+          "text": "现行漂移阈值为 8 单位。",
+          "epistemic_type": "fact",
+          "version_validity": "current_effective",
+          "confidence": "high",
+          "version_note": "v1 的 12 单位已改为 8 单位。",
+          "citations": [
+            {
+              "doc_id": "D07-1d4c552d",
+              "version_id": "v2",
+              "page": 1,
+              "paragraph": 3,
+              "quote": "Drift threshold is 8 units."
+            }
+          ]
+        },
+        {
+          "id": "S2",
+          "text": "校准表中 A 的读数为 7 单位。",
+          "epistemic_type": "fact",
+          "version_validity": "current_effective",
+          "confidence": "high",
+          "version_note": "",
+          "citations": [
+            {
+              "doc_id": "D03-3e3531d0",
+              "version_id": "v2",
+              "page": 1,
+              "paragraph": 2,
+              "quote": "A,7,units"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "question_id": "Q2",
+      "question": "旧版是否允许跳过校准？",
+      "answer_status": "answered_grounded",
+      "uncertainty_level": "L2_needs_confirmation",
+      "confidence": "medium",
+      "actionable_boundary": {
+        "needs_confirmation": "仅供追溯，执行前核对 v2。"
+      },
+      "statements": [
+        {
+          "id": "S3",
+          "text": "旧版允许跳过校准。",
+          "epistemic_type": "historical_fact",
+          "version_validity": "superseded",
+          "confidence": "medium",
+          "version_note": "已被 v2 替代，禁止沿用。",
+          "citations": [
+            {
+              "doc_id": "D05-e33d21d0",
+              "version_id": "v1",
+              "page": 1,
+              "paragraph": 3,
+              "quote": "Operators may skip calibration."
+            }
+          ]
+        },
+        {
+          "id": "S4",
+          "text": "现行版禁止跳过校准。",
+          "epistemic_type": "fact",
+          "version_validity": "current_effective",
+          "confidence": "medium",
+          "version_note": "v2 增加 not。",
+          "citations": [
+            {
+              "doc_id": "D07-1d4c552d",
+              "version_id": "v2",
+              "page": 1,
+              "paragraph": 3,
+              "quote": "Operators may not skip calibration."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "question_id": "Q3",
+      "question": "实验记录用什么词描述漂移，背景资料能解释原因吗？",
+      "answer_status": "partially_answered",
+      "uncertainty_level": "L2_needs_confirmation",
+      "confidence": "medium",
+      "actionable_boundary": {
+        "needs_confirmation": "因果解释需原始温度曲线。"
+      },
+      "statements": [
+        {
+          "id": "S5",
+          "text": "记录把校准后的漂移描述为 stable。",
+          "epistemic_type": "fact",
+          "version_validity": "current_effective",
+          "confidence": "medium",
+          "version_note": "",
+          "citations": [
+            {
+              "doc_id": "D04-b4acf6d8",
+              "version_id": "v3",
+              "page": 1,
+              "paragraph": 2,
+              "quote": "thermodynamic drift \"stable\""
+            }
+          ]
+        },
+        {
+          "id": "S6",
+          "text": "热稳定过程可能影响漂移，仅作背景。",
+          "epistemic_type": "background_context",
+          "version_validity": "background_only",
+          "confidence": "low",
+          "version_note": "",
+          "citations": [
+            {
+              "doc_id": "D02-7af33ee3",
+              "version_id": "v1",
+              "page": 1,
+              "paragraph": 2,
+              "quote": "Thermal settling can affect drift."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "question_id": "Q4",
+      "question": "是否有独立复现实验的误差分布？",
+      "answer_status": "insufficient_evidence",
+      "uncertainty_level": "L3_blocked_insufficient",
+      "confidence": "none",
+      "actionable_boundary": {
+        "missing_or_blocked_materials": [
+          "独立复现实验的逐次观测及误差表"
+        ]
+      },
+      "statements": [
+        {
+          "id": "S7",
+          "text": "当前可检索材料未提供独立复现实验的误差分布。",
+          "epistemic_type": "unknown",
+          "version_validity": "unknown",
+          "confidence": "none",
+          "version_note": "",
+          "citations": []
+        }
+      ]
+    }
+  ]
+}

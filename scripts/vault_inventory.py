@@ -1,0 +1,460 @@
+"""Read a local vault without following symlinks."""
+
+import argparse
+import re
+import stat
+from pathlib import Path
+
+from common import (
+    ROOT,
+    TraceLogger,
+    digest,
+    discover_output_contract,
+    extract_pdf,
+    hashfile,
+    lines,
+    load,
+    obj,
+    parse_structured_doc,
+    set_status_alias,
+    split_into_chunks,
+    string,
+    write,
+)
+
+TAX = load(ROOT / "config/taxonomy_and_aliases.yaml")
+DECLARED_PATH = re.compile(
+    r"[^\s:]+\.(?:pdf|md|markdown|txt|csv|tsv|jsonl?|bib|ris|enw|nbib|docx|ya?ml|html?|xml|tex)", re.I
+)
+SKIP = {
+    "rubric",
+    "criteria",
+    "weights",
+    "output_contract",
+    "examples",
+    "example",
+    "schema",
+    "description",
+    "expected",
+    "answer",
+    "answers",
+    "gold",
+    "scoring",
+    "evaluation",
+    "sample_outputs",
+}
+QKEY = {
+    "questions",
+    "question_list",
+    "queries",
+    "search_queries",
+    "questions_to_answer",
+    "qa_pairs",
+    "qa_questions",
+    "searches",
+    "research_questions",
+    "问题",
+    "问题列表",
+    "待回答问题",
+}
+DKEY = {
+    "documents",
+    "files",
+    "declared",
+    "entries",
+    "materials",
+    "library",
+    "sources",
+    "attachments",
+    "declared_files",
+    "file_list",
+    "resources",
+    "文档",
+    "文件",
+}
+
+
+def extract_case(case, task=""):
+    qs = []
+    declared = []
+    seen = set()
+
+    def add(q, key=""):
+        q = string(q)
+        if q and q not in seen:
+            seen.add(q)
+            used = {x["id"] for x in qs}
+            n = len(qs) + 1
+            ident = str(key or "Q" + str(n))
+            while ident in used:
+                ident = "Q" + str(n)
+                n += 1
+            qs.append({"id": ident, "question": q})
+
+    def visit(v, mode="", key=""):
+        if isinstance(v, list):
+            for x in v:
+                visit(x, mode)
+        elif isinstance(v, dict):
+            q = (
+                v.get("question")
+                or v.get("query")
+                or (v.get("text") or v.get("prompt") if mode == "q" else "")
+            )
+            if string(q) and (mode == "q" or "question" in v or "query" in v):
+                add(q, v.get("id") or v.get("question_id") or v.get("qid") or key)
+            file = v.get("path") or v.get("file") or v.get("filename") or v.get("relative_path")
+            if (mode == "d" and string(file) and "://" not in file and Path(file).suffix
+                    and not re.fullmatch(r"v?\d+(?:\.\d+)+", file, re.I)):
+                declared.append(file)
+            for k, x in v.items():
+                tag = k.lower()
+                if tag in SKIP or tag.startswith(
+                    ("rubric", "criteria", "example", "schema", "output_contract")
+                ):
+                    continue
+                if tag in QKEY:
+                    visit(x, "q")
+                elif tag in DKEY:
+                    visit(x, mode if mode == "q" and tag == "entries" else "d")
+                elif isinstance(x, (dict, list)):
+                    if not q or tag in ("items", "entries", "children"):
+                        visit(x, mode, k)
+                elif mode == "q" and not q and re.fullmatch(r"(?:q|question)?[-_]?\d+", tag):
+                    add(x, k)
+        elif mode == "q":
+            add(v)
+        elif mode == "d" and string(v) and DECLARED_PATH.fullmatch(v):
+            declared.append(v)
+
+    visit(case)
+    for m in re.finditer(r"(?m)^\s*(?:[-*]\s*)?(?:Q|问题)?(\d+)[.)、:：]\s*(.+[?？])\s*$", task):
+        add(m[2], "Q" + m[1])
+    return qs, sorted(set(declared))
+
+
+def scan(root, controls, exclude):
+    files = []
+    dirs = []
+    blocks = []
+    notes = []
+
+    def walk(path):
+        rel = path.relative_to(root).as_posix()
+        if rel != "." and rel in exclude:
+            notes.append("excluded:" + rel)
+            return
+        try:
+            info = path.lstat()
+        except OSError:
+            blocks.append("stat_failed:" + rel)
+            return
+        m = info.st_mode
+        base = dict(path=rel, mode=oct(stat.S_IMODE(m)), depth=len(Path(rel).parts))
+        if stat.S_ISDIR(m):
+            entry = dict(**base, status="ok")
+            dirs.append(entry)
+            try:
+                if not (m & 0o444 and m & 0o111):
+                    raise PermissionError()
+                children = sorted(path.iterdir())
+            except OSError:
+                entry["status"] = "directory_unreadable"
+                blocks.append("directory_unreadable:" + rel)
+                return
+            for child in children:
+                walk(child)
+            return
+        if path in controls:
+            return
+        ext = path.suffix.lower()
+        row = dict(**base, size=info.st_size, extension=ext, role="fixture", sha256="", status="ok")
+        files.append(row)
+        if stat.S_ISLNK(m):
+            row["status"] = "skipped_symlink"
+        elif not stat.S_ISREG(m):
+            row["status"] = "skipped_special_file"
+        elif not m & 0o444:
+            row["status"] = "file_unreadable"
+        else:
+            try:
+                row["sha256"] = hashfile(path)
+            except OSError:
+                row["status"] = "file_unreadable"
+            if row["sha256"] and (
+                path.name in {".DS_" + "Store", "Thumbs.db"}
+                or ext in (".png", ".jpeg", ".jpg", ".gif", ".ico")
+            ):
+                row["status"] = "skipped_os_noise"
+        if row["status"] != "ok":
+            (notes if row["status"] == "skipped_os_noise" else blocks).append(row["status"] + ":" + rel)
+
+    walk(root)
+    return files, dirs, blocks, notes
+
+
+def header(meta, ls):
+    data = {}
+    evidence = []
+    for line in ls[:40]:
+        if re.fullmatch(
+            r"[#\s\d.IVX-]*(?:References|Bibliography|Works Cited|参考文献)[:：]?\s*", line, re.I
+        ):
+            break
+        m = re.match(
+            r"^\s*[#* ]*(Title|Authors?|Year|Published online|Version|DOI|arXiv|Status|Type|标题|作者|年份|版本|状态)\s*[:：]\s*[* ]*(.+?)\s*$",
+            line,
+            re.I,
+        )
+        if m:
+            key = m[1].lower()
+            key = {
+                "author": "authors",
+                "published online": "year",
+                "标题": "title",
+                "作者": "authors",
+                "年份": "year",
+                "版本": "version",
+                "状态": "status",
+            }.get(key, key)
+            value = m[2].strip(" *")
+            if key == "year":
+                value = value[:4]
+            evidence.append(dict(field=key, value=value, excerpt=line))
+            data.setdefault(key, value)
+    for k, v in obj(meta).items():
+        key = "authors" if k == "author" else k.lower()
+        if isinstance(v, (str, int, float, list, dict)) and v:
+            if key == "year":
+                v = str(v).strip()[:4]
+            if key in ("year", "version", "type", "status"):
+                evidence.append(dict(field=key, value=str(v), excerpt="metadata." + k))
+            data.setdefault(key, v)
+    return data, evidence
+
+
+def admin_rows(ls, records, named=False):
+    labels = {v: k for k, vs in TAX["columns"].items() for v in vs}
+    rows = []
+    cols = []
+    title = next((s.strip(" #*\t") for s in ls if s.strip()), "")
+    named = named or bool(re.fullmatch(
+        r"(?:admin(?:istrative)?[ _-]+)?(?:version[ _-]+(?:notes|map|history|register)|alias(?:es| map)?|"
+        r"版本说明|版本表|别名表|归档说明)", title, re.I
+    ))
+
+    def accept(record, i):
+        explicit = named or any(string(k).lower() == "version_status" for k in obj(record))
+        record = {
+            labels[string(k).lower()]: str(v).strip(" \x60")
+            for k, v in obj(record).items()
+            if string(k).lower() in labels and v
+        }
+        if record.get("file") and len(record) > 1 and (
+            explicit or "alias" in record or "version" in record or {"family", "status"} <= record.keys()
+        ):
+            rows.append(dict(record, line=i))
+
+    for i, line in enumerate(ls, 1):
+        if "|" not in line:
+            cols = []
+            continue
+        parts = [s.strip(" *") for s in line.strip().strip("|").split("|")]
+        if "file" in [labels.get(k.lower()) for k in parts]:
+            cols = parts
+        elif cols and not re.fullmatch(r"[: -]+", parts[0]):
+            accept(dict(zip(cols, parts)), i)
+    for i, record in enumerate(records, 2):
+        accept(record, i)
+    return rows
+
+
+def role(path):
+    ext = path.suffix.lower()
+    if ext in TAX["bibliography"]:
+        return "bibliography"
+    if ext in (".csv", ".tsv", ".md", ".txt", ".json", ".yaml", ".yml") and re.search(
+        TAX["administrative"], path.stem, re.I
+    ):
+        return "administrative_note"
+    if ext in (".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml"):
+        return "data_table"
+    return "research_doc"
+
+
+def chunks_for(d, pages):
+    return split_into_chunks(
+        d["doc_id"],
+        d["version_id"],
+        d["version_status"],
+        pages,
+        d["extension"] in (".csv", ".tsv", ".jsonl", ".docx"),
+    )
+
+
+def summarize(w, inv, docs):
+    body = [
+        "# Library · " + str(inv["case_id"]),
+        "范围 " + str(inv["input_root"]),
+        "## 文件 / 版本 / 读取方式",
+    ]
+    for d in docs:
+        body.append(
+            " | ".join(
+                str(d[k])
+                for k in ("doc_id", "path", "version_id", "version_status", "status", "mode", "extractor")
+            )
+            + " | "
+            + str(d["metadata"].get("title") or "")[:100]
+        )
+    body += ["## 范围边界", *inv["blocking_issues"], *inv["advisory_issues"], "## 待答问题"]
+    body.extend(q["id"] + " " + q["question"] for q in inv["questions"])
+    write(w / "library_digest.md", "\n".join(body) + "\n")
+
+
+def inventory(a):
+    root = a.input.absolute()
+    w = a.work.resolve()
+    o = a.output.resolve()
+    roots = [root.resolve(), w, o]
+    if root.is_symlink() or len(set(roots)) != 3 or any(x in y.parents for x in roots for y in roots):
+        raise ValueError("use disjoint directories")
+    case = a.case.absolute()
+    task = a.task.absolute() if a.task else None
+    if case.is_symlink() or (task and task.is_symlink()):
+        raise ValueError("symlink control")
+    data = obj(load(case))
+    cid = data.get("case_id") or data.get("id") or root.name
+    partial = dict(case_id=cid, status="partial", uncertainty={"blocking_issues": ["pending inventory"]})
+    set_status_alias(partial, discover_output_contract(data), True)
+    write(o / "result.json", partial)
+    qs, declared = extract_case(data, task.read_text("utf-8-sig") if task else "")
+    controls = {case, root / "case.json", root / "task.md", task}
+    exclude = sorted({Path(p).as_posix() for p in a.exclude})
+    files, dirs, blocks, notes = scan(root, controls, exclude)
+    inv = dict(
+        case_id=cid,
+        case_path=str(case),
+        case_sha256=hashfile(case),
+        task_path=str(task or ""),
+        task_sha256=hashfile(task) if task else "",
+        input_root=str(root),
+        controls=sorted(str(p) for p in controls if p),
+        exclude=exclude,
+        stdlib_only=a.stdlib_only,
+        documents=files,
+        directories=dirs,
+        questions=qs,
+        declared=declared,
+        blocking_issues=blocks,
+        advisory_issues=notes,
+        admin_rows=[],
+        bibliography=[],
+    )
+    if not files:
+        blocks.append("no_files")
+    chunks = []
+    page_index = {}
+    names = set()
+    for i, d in enumerate(files, 1):
+        path = root / d["path"]
+        did = f"D{i:02d}-" + digest(d["path"].encode())[:8]
+        d.update(
+            doc_id=did,
+            version_id="unversioned",
+            version_status="ambiguous_version",
+            metadata={},
+            header_evidence=[],
+            extractor="none",
+            issues=[],
+        )
+        if path.name in names:
+            notes.append("same_basename:" + d["path"])
+        names.add(path.name)
+        if d["status"] != "ok":
+            continue
+        d["role"] = role(path)
+        try:
+            raw = path.read_bytes()
+            if digest(raw) != d["sha256"]:
+                raise ValueError("source changed")
+            pdf = d["extension"] == ".pdf" or b"%PDF-" in raw[:1024]
+            parsed = extract_pdf(path, a.stdlib_only) if pdf else parse_structured_doc(path, raw)
+            pages = parsed["pages"]
+            ls = pages[0][1] if pages else []
+            for k in ("status", "extractor", "issues", "encrypted", "attempts", "two_column_pages"):
+                if k in parsed:
+                    d[k] = parsed[k]
+            if pdf:
+                d["role"] = "research_doc"
+            d["metadata"], d["header_evidence"] = header(parsed["metadata"], ls)
+            if d["role"] == "bibliography":
+                inv["bibliography"].extend(dict(r, source=did) for r in parsed["records"])
+            elif not pdf and d["extension"] in (".csv", ".tsv", ".md", ".txt", ".json", ".yaml", ".yml"):
+                rows = admin_rows(ls, parsed["records"], d["role"] == "administrative_note")
+                if rows:
+                    d["role"] = "administrative_note"
+                    inv["admin_rows"].extend(dict(r, source=did) for r in rows)
+            if d["status"] == "ok":
+                page_index[did] = pages
+                chunks.extend(chunks_for(d, pages))
+            for issue in d["issues"]:
+                notes.append(d["path"] + ":" + issue)
+        except Exception as e:
+            d.update(status="parse_failed", issues=[str(e)])
+        if d["status"] != "ok":
+            blocks.append(d["status"] + ":" + d["path"])
+    if not any(d["status"] == "ok" for d in files):
+        blocks.append("no_readable_files")
+    for name in declared:
+        if not any(d["path"] == name or Path(d["path"]).name == name for d in files):
+            blocks.append("declared_missing:" + name)
+    hashes = {}
+    for d in files:
+        if d["sha256"]:
+            hashes.setdefault(d["sha256"], []).append(d["doc_id"])
+    inv["inventory_6_dimensions"] = dict(
+        file_types=sorted(set(d["extension"] for d in files)),
+        metadata={d["doc_id"]: d["metadata"] for d in files},
+        directory_tree=dirs,
+        duplicates=[ids for ids in hashes.values() if len(ids) > 1],
+        version_differences={d["doc_id"]: d["header_evidence"] for d in files},
+        permissions_and_sources=[
+            {k: d[k] for k in ("doc_id", "mode", "path", "sha256", "status")} for d in files
+        ],
+    )
+    for row in inv["admin_rows"] + inv["bibliography"]:
+        paths = row.get("attachments") or [row.get("file")]
+        row["matched_doc_ids"] = []
+        for path in paths:
+            if not string(path):
+                continue
+            matches = [d for d in files if d["path"] == path or path.endswith("/" + d["path"])]
+            if not matches:
+                matches = [d for d in files if Path(d["path"]).name == Path(path).name]
+            if len(matches) == 1:
+                row["matched_doc_ids"].append(matches[0]["doc_id"])
+            else:
+                notes.append("unresolved_attachment:" + path)
+    write(w / "pages.json", page_index)
+    inv["pages_sha256"] = hashfile(w / "pages.json")
+    write(w / "vault_inventory.json", inv)
+    write(w / "chunks.jsonl", lines(chunks))
+    summarize(w, inv, files)
+    write(w / "extracted_questions.json", qs)
+    partial.update(
+        library_manifest=files,
+        uncertainty=dict(blocking_issues=blocks + ["pending audit"], advisory_issues=notes),
+    )
+    write(o / "result.json", partial)
+    TraceLogger(w).log("vault_inventory", inv, inv["case_sha256"], vars(a))
+    print(len(files), "files", len(qs), "questions", blocks)
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    for key in ("input", "case", "work", "output", "task"):
+        p.add_argument("--" + key, type=Path, required=key != "task")
+    p.add_argument("--stdlib-only", action="store_true")
+    p.add_argument("--exclude", nargs="*", default=[])
+    inventory(p.parse_args())

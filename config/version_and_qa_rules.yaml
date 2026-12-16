@@ -1,0 +1,15 @@
+{
+ "priority":["review","admin","header","filename","sequence"],
+ "statuses":{
+ "current_effective":"current|effective|final|vor|published|现行|有效|已发布",
+ "superseded":"superseded|obsolete|deprecated|retired|淘汰|旧版|废止",
+ "draft_or_preprint":"draft|preprint|草稿|预印本",
+ "erratum_or_corrigendum":"erratum|corrigendum|correction|勘误",
+ "companion_supplement":"supplement(?:ary)?|companion|补充材料",
+ "background_only":"background|背景",
+ "ambiguous_version":"ambiguous|uncertain|待核实"
+ },
+ "levels":{"L1_actionable":["high","medium"],"L2_needs_confirmation":["medium","low","none"],"L3_blocked_insufficient":["low","none"]},
+ "refusal":["insufficient_evidence","blocked_by_access_or_format"],
+ "missing_required":"missing_or_blocked_materials"
+}

@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "answers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "question_id": {
+            "type": "string"
+          },
+          "question": {
+            "type": "string"
+          },
+          "answer_status": {
+            "enum": [
+              "answered_grounded",
+              "partially_answered",
+              "needs_confirmation",
+              "conflicting_evidence",
+              "insufficient_evidence",
+              "blocked_by_access_or_format"
+            ]
+          },
+          "uncertainty_level": {
+            "enum": [
+              "L1_actionable",
+              "L2_needs_confirmation",
+              "L3_blocked_insufficient"
+            ]
+          },
+          "confidence": {
+            "enum": [
+              "high",
+              "medium",
+              "low",
+              "none"
+            ]
+          },
+          "actionable_boundary": {
+            "type": "object",
+            "properties": {
+              "can_proceed": {
+                "type": "string"
+              },
+              "needs_confirmation": {
+                "type": "string"
+              },
+              "scope_limitations": {
+                "type": "string"
+              },
+              "missing_or_blocked_materials": {
+                "type": [
+                  "array",
+                  "string"
+                ]
+              }
+            },
+            "required": []
+          },
+          "statements": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "epistemic_type": {
+                  "enum": [
+                    "fact",
+                    "historical_fact",
+                    "background_context",
+                    "inference",
+                    "unknown"
+                  ]
+                },
+                "version_validity": {
+                  "type": "string"
+                },
+                "confidence": {
+                  "enum": [
+                    "high",
+                    "medium",
+                    "low",
+                    "none"
+                  ]
+                },
+                "citations": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "doc_id": {
+                        "type": "string"
+                      },
+                      "version_id": {
+                        "type": "string"
+                      },
+                      "page": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "paragraph": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "anchor": {
+                        "type": "string"
+                      },
+                      "quote": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "doc_id",
+                      "version_id",
+                      "page",
+                      "quote"
+                    ]
+                  }
+                },
+                "version_note": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "text",
+                "epistemic_type",
+                "version_validity",
+                "confidence",
+                "citations"
+              ]
+            },
+            "minItems": 1
+          }
+        },
+        "required": [
+          "question_id",
+          "question",
+          "answer_status",
+          "uncertainty_level",
+          "confidence",
+          "actionable_boundary",
+          "statements"
+        ]
+      },
+      "minItems": 1
+    }
+  },
+  "required": [
+    "answers"
+  ]
+}

@@ -1,0 +1,7 @@
+{
+ "bibliography":[".bib",".ris",".enw",".nbib"],
+ "administrative":"admin|alias|version[_ -]?(notes|map|history)|版本说明|别名|版本表|manifest",
+ "columns":{"file":["file","filename","path","document","文件","文件名","路径"],"alias":["aliases","alias","别名"],"version":["version","ver","version_id","版本号","版本"],"status":["status","role","version_status","状态","效力"],"family":["family","lineage","work","系列"]},
+ "stop":["is","what","the","of","and","in","to","are","for","how","a","which","请问","何为","什么","多少","是否","如何","现行","请","的","是"],
+ "synonyms":[["threshold","阈值","限值"],["calibration","校准","标定"],["protocol","规程","方案"],["temperature","温度"],["limit","上限"],["禁止","不得","prohibited"]]
+}

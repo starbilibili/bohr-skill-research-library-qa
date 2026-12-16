@@ -1,0 +1,17 @@
+{
+  "_example_notice": "ILLUSTRATIVE_SYNTHETIC_EXAMPLE_ONLY",
+  "case_id": "synthetic-optics",
+  "status": "complete",
+  "summary": {
+    "files": 8,
+    "lineages": 6,
+    "questions": {
+      "expected": 4,
+      "matched": 4
+    },
+    "claims": 7,
+    "citations": 6
+  },
+  "illustrative_anchor": "[D07-1d4c552d:v2:p1:para3:l8-l9]",
+  "note": "仅展示部分字段，完整结果由演示脚本生成。"
+}

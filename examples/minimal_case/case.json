@@ -1,0 +1,11 @@
+{
+ "case_id":"synthetic-optics",
+ "request":{"questions":[
+ {"id":"Q1","question":"现行阈值和校准表读数分别是多少？"},
+ {"id":"Q2","question":"旧版是否允许跳过校准？"},
+ {"id":"Q3","question":"实验记录用什么词描述漂移，背景资料能解释原因吗？"},
+ {"id":"Q4","question":"是否有独立复现实验的误差分布？"}]},
+ "output_contract":{"result_json":"result.json","schema":{"json_schema":{
+ "type":"object","required":["case_id","summary","answers","sources","status","uncertainty","change_records"],
+ "properties":{"status":{"enum":["partial","complete"]},"answers":{"type":"array","minItems":4},"summary":{"type":"object"}}}}}
+}
