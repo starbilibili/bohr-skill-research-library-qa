@@ -1,4 +1,4 @@
-"""Run only the bundled synthetic case. Persist with --dest NEW_DIRECTORY."""
+"""Run only the bundled synthetic case. Persist with --keep-out DIR (or --dest NEW_DIRECTORY)."""
 
 import argparse
 import json
@@ -78,10 +78,31 @@ def run(base, stdlib=False):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--stdlib-only", action="store_true")
+    p.add_argument("--keep-out", type=Path)
     p.add_argument("--dest", type=Path)
     a = p.parse_args()
-    with tempfile.TemporaryDirectory() as tmp:
-        base = a.dest or Path(tmp)
-        if a.dest:
-            base.mkdir(parents=True)
-        print(json.dumps(run(base, a.stdlib_only)))
+    keep = a.keep_out or a.dest
+    if keep:
+        keep = keep.resolve()
+        if keep.exists():
+            if not keep.is_dir() or any(keep.iterdir()):
+                p.error("--keep-out must be a new or empty directory")
+        else:
+            keep.mkdir(parents=True)
+        stats = run(keep, a.stdlib_only)
+        stats["kept_dir"] = str(keep)
+        stats["artifacts"] = {
+            name: str(keep / "output" / name)
+            for name in (
+                "result.json",
+                "qa_report.md",
+                "final_reply_brief.md",
+                "evidence_citations.csv",
+                "library_manifest.csv",
+                "tool_trace.json",
+            )
+        }
+        print(json.dumps(stats))
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            print(json.dumps(run(Path(tmp), a.stdlib_only)))

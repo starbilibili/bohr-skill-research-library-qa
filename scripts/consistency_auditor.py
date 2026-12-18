@@ -225,12 +225,21 @@ def check(w, o, case_path):
             result = obj(load(o / "result.json"))
         except Exception:
             result = {"case_id": obj(c).get("case_id")}
-    write(o / "result.json", downgrade(result, issues, schema) if issues else result)
+    final = downgrade(result, issues, schema) if issues else result
+    post_errors = validate_against_contract(final, schema, [])
+    write(o / "result.json", final)
     report = dict(
         status="partial" if issues else "complete",
         gates=gates,
         blocking_issues=issues,
-        advisory_issues=obj(c).get("advisory_issues") or [],
+        advisory_issues=unique(
+            (obj(c).get("advisory_issues") or [])
+            + (["contract_cannot_express_blockers"] if post_errors else [])
+        ),
+    )
+    write(
+        w / "validation.json",
+        dict(stage="gates", result_errors=post_errors, gates=gates, blocking_issues=issues),
     )
     if isinstance(obj(c).get("brief"), str):
         write(o / "final_reply_brief.md", signed_brief(c, report))

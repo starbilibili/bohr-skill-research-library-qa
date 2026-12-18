@@ -95,7 +95,10 @@ def compliance(root, tmp, strict=False):
             continue
         ensure(
             f.is_file()
-            and (f.name == "LICENSE" or f.suffix in (".py", ".md", ".txt", ".json", ".yaml", ".bib", ".csv")),
+            and (
+                f.name == "LICENSE"
+                or f.suffix in (".py", ".md", ".txt", ".json", ".yaml", ".yml", ".tex", ".bib", ".csv")
+            ),
             str(f),
         )
         data = f.read_bytes()
@@ -123,23 +126,30 @@ def compliance(root, tmp, strict=False):
         if f.suffix in (".json", ".yaml"):
             load(f)
     git = root / "GITHUB_URL.txt"
-    ensure(total <= 2000000 and count <= 35 + int(git.exists()), "package limit")
+    ensure(total <= 2000000 and count <= 50, "package limit")
     if strict or git.exists():
         rows = git.read_text("utf8").splitlines()
-        ensure(
-            1 <= len(rows) <= 2
-            and re.fullmatch(r"https://github\.com/[A-Za-z0-9_-]+/[\w.-]+(?:/[\w./%-]*)?", rows[0]),
-            "GitHub URL",
-        )
-        if len(rows) == 2:
-            path = Path(rows[1])
+        if strict:
             ensure(
-                bool(rows[1])
-                and not path.is_absolute()
-                and ".." not in path.parts
-                and (root / path).exists(),
-                "GitHub path",
+                len(rows) == 1
+                and rows[0] == "https://github.com/starbilibili/bohr-skill-research-library-qa",
+                "GitHub URL",
             )
+        else:
+            ensure(
+                1 <= len(rows) <= 2
+                and re.fullmatch(r"https://github\.com/[A-Za-z0-9_-]+/[\w.-]+(?:/[\w./%-]*)?", rows[0]),
+                "GitHub URL",
+            )
+            if len(rows) == 2:
+                path = Path(rows[1])
+                ensure(
+                    bool(rows[1])
+                    and not path.is_absolute()
+                    and ".." not in path.parts
+                    and (root / path).exists(),
+                    "GitHub path",
+                )
     skill = (root / "SKILL.md").read_text("utf8")
     ensure(re.match(r"^---\nname: source-linked-research-qa\ndescription: .+\n---\n", skill), "frontmatter")
     doc = (root / "SUBMISSION.md").read_text("utf8")

@@ -8,6 +8,7 @@ from pathlib import Path
 from common import (
     ROOT,
     TraceLogger,
+    build_partial_result,
     digest,
     discover_output_contract,
     extract_pdf,
@@ -16,7 +17,8 @@ from common import (
     load,
     obj,
     parse_structured_doc,
-    set_status_alias,
+    resolve_spec,
+    select_object_variant,
     split_into_chunks,
     string,
     write,
@@ -292,6 +294,102 @@ def chunks_for(d, pages):
     )
 
 
+def skeleton_answers(qs):
+    answers = []
+    for n, q in enumerate(qs, 1):
+        answers.append(
+            dict(
+                question_id=q["id"],
+                question=q["question"],
+                answer_status="insufficient_evidence",
+                uncertainty_level="L3_blocked_insufficient",
+                confidence="none",
+                actionable_boundary=dict(
+                    can_proceed="",
+                    needs_confirmation="",
+                    scope_limitations="当前仅为 Step 1 骨架，尚未完成逐句证据核验。",
+                    missing_or_blocked_materials=["完成原文检索与逐句引句核验"],
+                ),
+                statements=[
+                    dict(
+                        id="S" + str(n),
+                        text="当前索引尚未完成逐句核验，暂不能形成可执行结论。",
+                        epistemic_type="unknown",
+                        version_validity="unknown",
+                        confidence="none",
+                        version_note="",
+                        citations=[],
+                    )
+                ],
+            )
+        )
+    return answers
+
+
+def pad_contract_answers(schema, base, notes):
+    answers = list(base.get("answers") or [])
+    variant = select_object_variant(schema, base)
+    spec = obj(variant.get("properties")).get("answers")
+    if spec is None:
+        return answers
+    try:
+        spec = obj(resolve_spec(spec, schema))
+    except (ValueError, KeyError, IndexError, TypeError, RecursionError):
+        return answers
+    minimum = spec.get("minItems")
+    if (
+        not isinstance(minimum, int)
+        or isinstance(minimum, bool)
+        or not 0 < minimum <= 64
+        or len(answers) >= minimum
+    ):
+        return answers
+    used_ids = {a.get("question_id") for a in answers}
+    used_stmt = {s.get("id") for a in answers for s in a.get("statements", [])}
+    padded = list(answers)
+    index = 0
+    while len(padded) < minimum:
+        index += 1
+        qid = "PENDING_" + str(index)
+        while qid in used_ids:
+            index += 1
+            qid = "PENDING_" + str(index)
+        sid = "S_PENDING_" + str(index)
+        while sid in used_stmt:
+            sid = sid + "_"
+        used_ids.add(qid)
+        used_stmt.add(sid)
+        padded.append(
+            dict(
+                question_id=qid,
+                question="契约要求 answers 至少 " + str(minimum) + " 项；本项仅为 Step 1 契约占位，不对应真实问题。",
+                answer_status="insufficient_evidence",
+                uncertainty_level="L3_blocked_insufficient",
+                confidence="none",
+                actionable_boundary=dict(
+                    can_proceed="",
+                    needs_confirmation="",
+                    scope_limitations="仅作 Step 1 契约 minItems 占位，不代表真实待答问题；Step 5/6 将按真实问题重写。",
+                    missing_or_blocked_materials=["pending_contract_min_items"],
+                ),
+                statements=[
+                    dict(
+                        id=sid,
+                        text="契约占位项：无对应真实问题与证据，不得作为结论采用。",
+                        epistemic_type="unknown",
+                        version_validity="unknown",
+                        confidence="none",
+                        version_note="",
+                        citations=[],
+                    )
+                ],
+            )
+        )
+    if "pending_contract_min_items" not in notes:
+        notes.append("pending_contract_min_items")
+    return padded
+
+
 def summarize(w, inv, docs):
     body = [
         "# Library · " + str(inv["case_id"]),
@@ -325,13 +423,37 @@ def inventory(a):
         raise ValueError("symlink control")
     data = obj(load(case))
     cid = data.get("case_id") or data.get("id") or root.name
-    partial = dict(case_id=cid, status="partial", uncertainty={"blocking_issues": ["pending inventory"]})
-    set_status_alias(partial, discover_output_contract(data), True)
-    write(o / "result.json", partial)
+    schema = discover_output_contract(data)
     qs, declared = extract_case(data, task.read_text("utf-8-sig") if task else "")
+    skeleton = skeleton_answers(qs)
+    bootstrap_notes = []
+    early = dict(
+        case_id=cid,
+        status="partial",
+        summary=dict(
+            files=0,
+            questions=dict(expected=len(qs), matched=0),
+            claims=0,
+            citations=0,
+            stage="pending_inventory",
+        ),
+        answers=skeleton,
+        sources=[],
+        uncertainty=dict(blocking_issues=["pending inventory"]),
+        change_records=[dict(action="pending_inventory")],
+    )
+    early["answers"] = pad_contract_answers(schema, early, bootstrap_notes)
+    partial, boot_errors = build_partial_result(schema, early, bootstrap_notes)
+    write(o / "result.json", partial)
+    write(
+        w / "bootstrap_validation.json",
+        dict(stage="pending_inventory", errors=boot_errors, notes=bootstrap_notes),
+    )
     controls = {case, root / "case.json", root / "task.md", task}
     exclude = sorted({Path(p).as_posix() for p in a.exclude})
     files, dirs, blocks, notes = scan(root, controls, exclude)
+    if not qs:
+        notes.append("no_questions_extracted")
     inv = dict(
         case_id=cid,
         case_path=str(case),
@@ -442,11 +564,39 @@ def inventory(a):
     write(w / "chunks.jsonl", lines(chunks))
     summarize(w, inv, files)
     write(w / "extracted_questions.json", qs)
-    partial.update(
+    write(w / "qa_draft_skeleton.json", {"answers": skeleton})
+    write(w / "custom_questions_template.json", [])
+    write(w / "review_overlay_skeleton.json", {"overrides": []})
+    final_base = dict(
+        case_id=cid,
+        status="partial",
+        summary=dict(
+            files=len(files),
+            questions=dict(expected=len(qs), matched=0),
+            claims=0,
+            citations=0,
+            stage="inventory",
+        ),
+        answers=skeleton,
+        sources=[],
         library_manifest=files,
         uncertainty=dict(blocking_issues=blocks + ["pending audit"], advisory_issues=notes),
+        change_records=[
+            dict(
+                action="inventory",
+                case_sha256=inv["case_sha256"],
+                files=len(files),
+                questions=len(qs),
+            )
+        ],
     )
+    final_base["answers"] = pad_contract_answers(schema, final_base, bootstrap_notes)
+    partial, boot_errors = build_partial_result(schema, final_base, bootstrap_notes)
     write(o / "result.json", partial)
+    write(
+        w / "bootstrap_validation.json",
+        dict(stage="inventory", errors=boot_errors, notes=bootstrap_notes),
+    )
     TraceLogger(w).log("vault_inventory", inv, inv["case_sha256"], vars(a))
     print(len(files), "files", len(qs), "questions", blocks)
 

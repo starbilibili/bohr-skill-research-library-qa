@@ -1,24 +1,24 @@
 """Render a reviewable candidate, preserving the complete payload while gates run."""
 
 import argparse
-import copy
 import json
 from pathlib import Path
 
 from common import (
     TraceLogger,
     arr,
-    closed,
     compact,
     csv_text,
     discover_output_contract,
+    downgrade_result,
+    field,
     hashfile,
     load,
     obj,
     project_to_contract,
-    properties,
+    prune_to_schema,
     readlines,
-    set_status_alias,
+    string,
     unique,
     validate_against_contract,
     write,
@@ -36,22 +36,28 @@ def csvs(g, audit):
     }
 
 
-def downgrade(result, failures, schema):
-    out = copy.deepcopy(result)
-    set_status_alias(out, schema, True)
-    for k in ("uncertainty", "change_records", "blocking_issues"):
-        if closed(schema) and k not in properties(schema):
-            continue
-        v = out.get(k)
-        if k == "blocking_issues":
-            out[k] = unique(arr(v) + failures)
-        elif isinstance(v, dict):
-            v["blocking_issues"] = failures
-        elif isinstance(v, str):
-            out[k] = v + " blocking_issues " + str(failures)
-        else:
-            out[k] = arr(v) + [dict(blocking_issues=failures)]
-    return out
+downgrade = downgrade_result
+
+
+def conflict_line(entry):
+    entry = obj(entry)
+    parts = [string(entry.get("kind")) or "conflict"]
+    if entry.get("doc_id"):
+        parts.append(str(entry["doc_id"]))
+    if arr(entry.get("fields")):
+        parts.append("字段 " + ",".join(map(str, arr(entry["fields"]))))
+    evidence = entry.get("evidence")
+    snippets = []
+    for item in evidence if isinstance(evidence, list) else [evidence]:
+        if isinstance(item, dict):
+            snippets.append(
+                " ".join(str(k) + "=" + cell(str(v))[:120] for k, v in item.items())
+            )
+        elif item is not None:
+            snippets.append(cell(item))
+    if snippets:
+        parts.append("证据 " + "；".join(snippets))
+    return "- " + " · ".join(parts)
 
 
 def render(inv, g, audit, body, append, unc):
@@ -116,9 +122,44 @@ def render(inv, g, audit, body, append, unc):
             + cell(c["quote"])
             + "”"
         )
-    rows += ["", "## 5 证据缺口与冲突"]
-    for k, v in unc.items():
-        rows.append("- " + k + " · " + json.dumps(v, ensure_ascii=False))
+    rows += ["", "## 5 证据缺口与冲突", "### 5.1 阻塞问题"]
+    blocking = arr(unc.get("blocking_issues"))
+    rows.extend("- " + cell(x) for x in blocking) if blocking else rows.append("- 无")
+    rows += ["", "### 5.2 版本与元数据冲突"]
+    conflicts = arr(unc.get("conflicts"))
+    rows.extend(conflict_line(x) for x in conflicts) if conflicts else rows.append("- 无")
+    rows += [
+        "",
+        "### 5.3 逐问行动边界",
+        "",
+        "| 问题 | 等级 | 可推进 | 需确认 | 范围限制 | 缺件/受阻 |",
+        "|---|---|---|---|---|---|",
+    ]
+    for boundary in arr(unc.get("boundaries")):
+        details = obj(boundary.get("details"))
+        missing = details.get("missing_or_blocked_materials")
+        missing_text = (
+            "；".join(map(str, arr(missing))) if isinstance(missing, list) else str(missing or "")
+        )
+        rows.append(
+            "| "
+            + " | ".join(
+                cell(x)
+                for x in (
+                    boundary.get("id", ""),
+                    boundary.get("level", ""),
+                    details.get("can_proceed") or "—",
+                    details.get("needs_confirmation") or "—",
+                    details.get("scope_limitations") or "—",
+                    missing_text or "—",
+                )
+            )
+            + " |"
+        )
+    rows += ["", "### 5.4 非阻塞告警与范围"]
+    advisory = arr(unc.get("advisory_issues"))
+    rows.extend("- " + cell(x) for x in advisory) if advisory else rows.append("- 无")
+    rows.append("- 范围 · " + cell(unc.get("scope") or "local indexed evidence only"))
     rows += [
         "",
         "## 6 重放与恢复",
@@ -202,27 +243,38 @@ def compile_candidate(w, case, body, append, overrides):
     result = project_to_contract(
         schema, base, extra, {k: v for k, v in overrides.items() if k not in protected}, notes
     )
-    errors.extend(validate_against_contract(result, schema, notes))
-    unc.update(advisory_issues=unique(notes), blocking_issues=unique(errors))
+    candidate_unc = unc
     if "uncertainty" in result:
-        result["uncertainty"] = unc
-    report = render(inv, g, audit, body, append, unc)
+        candidate_unc = prune_to_schema(unc, field(schema, "uncertainty"), schema)
+        result["uncertainty"] = candidate_unc
+    errors.extend(validate_against_contract(result, schema, notes))
+    report_unc = dict(unc, advisory_issues=unique(notes), blocking_issues=unique(errors))
+    report = render(inv, g, audit, body, append, report_unc)
     brief = [
-        "# " + str(inv["case_id"]),
-        "以最终门禁为准，未签发前请勿采用。",
-        f"{summary['files']} 项资料，{summary['citations']} 条引句。",
+        "# " + str(inv["case_id"]) + " · 科研执行摘要",
+        f"{summary['files']} 项资料，{summary['citations']} 条引句，"
+        f"{summary['questions']['matched']}/{summary['questions']['expected']} 题已核。",
     ]
     for a in audit["answers"]:
-        brief += ["", a["question_id"] + " · " + a["uncertainty_level"] + " · " + a["answer_status"]]
+        brief += ["", "## " + a["question_id"] + " · " + a["answer_status"] + " · " + a["uncertainty_level"]]
         brief.extend("- " + s["id"] + " " + s["text"] for s in a["statements"])
-        brief.append(json.dumps(a["actionable_boundary"], ensure_ascii=False))
+        boundary = obj(a["actionable_boundary"])
+        for label, key in (("可推进", "can_proceed"), ("需确认", "needs_confirmation"), ("范围", "scope_limitations")):
+            value = string(boundary.get(key))
+            if value:
+                brief.append("- " + label + "：" + cell(value))
+        missing = boundary.get("missing_or_blocked_materials")
+        missing_items = arr(missing) if isinstance(missing, list) else ([missing] if string(missing) else [])
+        if missing_items:
+            brief.append("- 缺件：" + "；".join(cell(x) for x in missing_items))
+    brief += ["", "复核：qa_report.md · evidence_citations.csv · library_manifest.csv · tool_trace.json"]
     if errors:
-        brief.append("暂勿采用 " + str(errors))
+        brief.append("阻塞：" + "；".join(cell(x) for x in unique(errors)))
     return dict(
         result=result,
         report=report,
         brief=compact("\n".join(brief)) + "\n",
-        uncertainty=unc,
+        uncertainty=candidate_unc,
         blocking_issues=unique(errors),
         advisory_issues=unique(notes),
         audit_sha256=hashfile(w / "qa_audit.json"),
@@ -259,6 +311,14 @@ def main():
     write(
         o / "result.json",
         downgrade(c["result"], c["blocking_issues"] + ["pending gates"], discover_output_contract(case)),
+    )
+    write(
+        w / "validation.json",
+        dict(
+            stage="compile",
+            blocking_issues=c["blocking_issues"],
+            advisory_issues=c["advisory_issues"],
+        ),
     )
     write(o / "qa_report.md", c["report"])
     write(o / "final_reply_brief.md", c["brief"])

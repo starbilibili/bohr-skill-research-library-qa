@@ -983,7 +983,7 @@ def extract_pdf(path, stdlib_only=False):
         if clean(out):
             text, engine = out, name
             return True
-        if not locked:
+        if name != "stdlib" or not locked:
             readable, lost = BAD_GLYPH.subn("", out)
             count = sum(c.isalnum() for c in readable)
             if count >= MIN_READABLE and lost * 10 < count + lost:
@@ -1295,7 +1295,7 @@ def discover_output_contract(case_obj, notes=None):
             raw = {"text_spec": raw}
 
     def structured(x):
-        return isinstance(x, dict) and (
+        return isinstance(x, bool) or (isinstance(x, dict) and (
             bool(
                 set(x)
                 & {
@@ -1306,29 +1306,35 @@ def discover_output_contract(case_obj, notes=None):
                     "required_fields",
                     "anyOf",
                     "oneOf",
+                    "allOf",
                     "$ref",
                     "$schema",
                 }
             )
             or any(structured(x.get(k)) for k in WRAPS)
-        )
+        ))
 
     def unwrap(x):
-        if not isinstance(x, dict) or "properties" in x:
+        if isinstance(x, bool) or not isinstance(x, dict) or "properties" in x:
             return x
         for k in WRAPS:
             if structured(x.get(k)):
+                inner = unwrap(x[k])
+                if isinstance(inner, bool):
+                    return inner
                 return {
                     **{
                         j: x[j]
                         for j in ("required", "additionalProperties", "$defs", "definitions")
                         if j in x
                     },
-                    **unwrap(x[k]),
+                    **inner,
                 }
         return x
 
     raw = unwrap(raw)
+    if raw is True or raw is False:
+        return raw
     if not raw or obj(raw).get("text_spec") or isinstance(raw, str):
         notes.append("text_spec: " + str(raw) if raw else "fallback contract")
         return load(ROOT / "schemas/result_fallback.schema.json")
@@ -1366,6 +1372,12 @@ def discover_output_contract(case_obj, notes=None):
         for k in ("anyOf", "oneOf", "allOf"):
             if k in v:
                 out[k] = list(map(shape, arr(v[k])))
+        if out.get("nullable") is True:
+            declared = out.get("type")
+            if isinstance(declared, str):
+                out["type"] = [declared, "null"]
+            elif isinstance(declared, list) and "null" not in declared:
+                out["type"] = declared + ["null"]
         return out
 
     return shape(raw)
@@ -1438,8 +1450,12 @@ def validate_against_contract(value, contract, notes):
                 if bound is not None and sign * num < sign * bound:
                     errs.append(path + " " + k + suffix)
                 exc = s.get("exclusive" + k.capitalize() + "imum")
-                if suffix == "imum" and exc is not None and sign * num <= sign * exc:
-                    errs.append(path + " exclusive " + k)
+                if suffix == "imum" and exc is not None:
+                    if isinstance(exc, bool):
+                        if exc and bound is not None and sign * num <= sign * bound:
+                            errs.append(path + " exclusive " + k)
+                    elif sign * num <= sign * exc:
+                        errs.append(path + " exclusive " + k)
         return errs
 
     try:
@@ -1448,49 +1464,439 @@ def validate_against_contract(value, contract, notes):
         return ["contract: " + str(exc)]
 
 
-def properties(contract):
+def _resolve_safe(spec, root):
     try:
-        return obj(obj(resolve_spec(contract, contract)).get("properties"))
-    except (ValueError, KeyError, IndexError, TypeError):
+        return resolve_spec(spec, root)
+    except (ValueError, KeyError, IndexError, TypeError, RecursionError):
+        return spec
+
+
+def schema_types(spec, root=None):
+    root = spec if root is None else root
+    out = []
+
+    def collect(s, depth):
+        if depth > 16 or isinstance(s, bool):
+            return
+        s = obj(_resolve_safe(s, root))
+        declared = s.get("type")
+        out.extend([declared] if isinstance(declared, str) else arr(declared))
+        if s.get("nullable") is True:
+            out.append("null")
+        for kind in ("anyOf", "oneOf", "allOf"):
+            for sub in arr(s.get(kind)):
+                collect(sub, depth + 1)
+
+    collect(spec, 0)
+    return unique(out)
+
+
+def _merge_specs(specs):
+    out = {}
+    props = {}
+    required = []
+    for spec in specs:
+        for k, v in obj(spec).items():
+            if k == "properties":
+                props.update(obj(v))
+            elif k == "required":
+                required.extend(arr(v))
+            elif k == "additionalProperties":
+                if out.get("additionalProperties") is False or v is False:
+                    out["additionalProperties"] = False
+                elif "additionalProperties" not in out:
+                    out["additionalProperties"] = v
+            else:
+                out.setdefault(k, v)
+    if props:
+        out["properties"] = props
+    if required:
+        out["required"] = unique(required)
+    return out
+
+
+def effective_object_schemas(contract, root=None):
+    root = contract if root is None else root
+
+    def variants(s, depth):
+        s = _resolve_safe(s, root)
+        if s is True:
+            return [{}]
+        if s is False:
+            return []
+        s = obj(s)
+        if depth > 16:
+            return [s]
+        base = {k: v for k, v in s.items() if k not in ("allOf", "oneOf", "anyOf")}
+        merged = [base]
+        for sub in arr(s.get("allOf")):
+            merged = [_merge_specs([m, v]) for m in merged for v in variants(sub, depth + 1)]
+        branches = arr(s.get("oneOf")) + arr(s.get("anyOf"))
+        if branches:
+            expanded = []
+            for sub in branches:
+                for v in variants(sub, depth + 1):
+                    expanded.extend(_merge_specs([m, v]) for m in merged)
+            return expanded
+        return merged
+
+    return variants(contract, 0)
+
+
+def select_object_variant(contract, data=None):
+    variants = effective_object_schemas(contract)
+    if not variants:
         return {}
+    data = obj(data)
+
+    def status_choices(variant):
+        spec = obj(variant.get("properties")).get("status")
+        choices = []
+
+        def collect(s, depth):
+            if depth > 16 or isinstance(s, bool):
+                return
+            s = obj(_resolve_safe(s, contract))
+            choices.extend(arr(s.get("enum")))
+            if "const" in s:
+                choices.append(s["const"])
+            for kind in ("anyOf", "oneOf", "allOf"):
+                for sub in arr(s.get(kind)):
+                    collect(sub, depth + 1)
+
+        if spec is not None:
+            collect(spec, 0)
+        return choices
+
+    def score(variant):
+        props = obj(variant.get("properties"))
+        forbidden = (
+            sum(k not in props for k in data)
+            if variant.get("additionalProperties") is False
+            else 0
+        )
+        status_fit = 0
+        if "status" in data and "status" in props:
+            choices = status_choices(variant)
+            if not choices or data["status"] in choices:
+                status_fit = 1
+        return (
+            sum(k in data for k in arr(variant.get("required"))),
+            sum(k in data for k in props),
+            -forbidden,
+            status_fit,
+        )
+
+    return max(variants, key=score)
+
+
+def properties(contract):
+    out = {}
+    for variant in effective_object_schemas(contract):
+        for k, v in obj(variant.get("properties")).items():
+            out.setdefault(k, v)
+    return out
 
 
 def closed(contract):
-    try:
-        return obj(resolve_spec(contract, contract)).get("additionalProperties") is False
-    except (ValueError, KeyError, IndexError, TypeError):
-        return False
+    variants = effective_object_schemas(contract)
+    return bool(variants) and all(v.get("additionalProperties") is False for v in variants)
 
 
 def field(contract, k):
-    try:
-        return obj(resolve_spec(properties(contract).get(k), contract))
-    except (ValueError, KeyError, IndexError, TypeError):
-        return {}
+    for variant in effective_object_schemas(contract):
+        props = obj(variant.get("properties"))
+        if k in props:
+            return obj(_resolve_safe(props[k], contract))
+    return {}
 
 
-def set_status_alias(out, contract, partial=False):
-    if closed(contract) and "status" not in properties(contract):
+def set_status_alias(out, contract, partial=False, notes=None, root=None):
+    root = contract if root is None else root
+    variants = effective_object_schemas(contract, root)
+    has_status = any("status" in obj(v.get("properties")) for v in variants)
+    is_closed = bool(variants) and all(v.get("additionalProperties") is False for v in variants)
+    if is_closed and not has_status:
         out.pop("status", None)
         return
-    spec = field(contract, "status")
-    choices = arr(spec.get("enum")) or ([spec["const"]] if "const" in spec else [])
-    for sub in arr(spec.get("anyOf")) + arr(spec.get("oneOf")):
-        choices = choices + arr(obj(sub).get("enum")) + ([sub["const"]] if "const" in obj(sub) else [])
+    spec = {}
+    for variant in variants:
+        props = obj(variant.get("properties"))
+        if "status" in props:
+            spec = obj(_resolve_safe(props["status"], root))
+            break
+    choices = []
+
+    def collect(s, depth):
+        if depth > 16 or isinstance(s, bool):
+            return
+        s = obj(_resolve_safe(s, root))
+        choices.extend(arr(s.get("enum")))
+        if "const" in s:
+            choices.append(s["const"])
+        for kind in ("anyOf", "oneOf", "allOf"):
+            for sub in arr(s.get(kind)):
+                collect(sub, depth + 1)
+
+    collect(spec, 0)
     aliases = (
         ("partial", "incomplete", "pending", "blocked", "failed", "error")
         if partial
         else ("complete", "completed", "ok", "success", "done")
     )
-    for a in aliases:
+    for alias in aliases:
         for v in choices:
-            if string(v).lower() == a:
+            if string(v).lower() == alias:
                 out["status"] = v
                 return
-    if choices and partial:
-        out.pop("status", None)
-    else:
+    required = any("status" in arr(v.get("required")) for v in variants)
+    success = {"complete", "completed", "ok", "success", "done"}
+    if choices:
+        if partial:
+            nonsuccess = [v for v in choices if string(v).lower() not in success]
+            if required and nonsuccess:
+                out["status"] = nonsuccess[0]
+            else:
+                out.pop("status", None)
+                if required and notes is not None:
+                    notes.append("contract_cannot_express_partial_status")
+        elif required:
+            out["status"] = choices[0]
+        else:
+            out.pop("status", None)
+    elif has_status or not is_closed:
         out["status"] = aliases[0]
+
+
+def build_schema_placeholder(spec, root=None, depth=0):
+    root = spec if root is None else root
+    s = _resolve_safe(spec, root)
+    if isinstance(s, bool) or depth > 16:
+        return None
+    s = obj(s)
+    if "const" in s:
+        return copy.deepcopy(s["const"])
+    if arr(s.get("enum")):
+        return copy.deepcopy(arr(s["enum"])[0])
+    if "default" in s:
+        return copy.deepcopy(s["default"])
+    for kind in ("anyOf", "oneOf"):
+        if arr(s.get(kind)):
+            return build_schema_placeholder(arr(s[kind])[0], root, depth + 1)
+    if arr(s.get("allOf")):
+        parts = [_resolve_safe(x, root) for x in arr(s["allOf"])]
+        merged = _merge_specs([p for p in parts if not isinstance(p, bool)])
+        merged = {**{k: v for k, v in s.items() if k != "allOf"}, **merged}
+        return build_schema_placeholder(merged, root, depth + 1)
+    types = schema_types(s, root)
+    if "object" in types or ("properties" in s and not types):
+        out = {}
+        props = obj(s.get("properties"))
+        for k in arr(s.get("required")):
+            sub = props.get(k)
+            if sub is None:
+                sub = s.get("additionalProperties")
+            out[k] = build_schema_placeholder(True if sub is None else sub, root, depth + 1)
+        return out
+    if "array" in types or ("items" in s and not types):
+        count = s.get("minItems")
+        count = count if isinstance(count, int) and 0 <= count <= 64 else 0
+        item = s.get("items", True)
+        return [build_schema_placeholder(item, root, depth + 1) for _ in range(count)]
+    if "string" in types:
+        minimum = s.get("minLength") or 0
+        minimum = minimum if isinstance(minimum, int) and 0 <= minimum <= 256 else 0
+        text = "pending"
+        return text if len(text) >= minimum else text + "x" * (minimum - len(text))
+    if "integer" in types or "number" in types:
+        integer = "integer" in types
+
+        def bump(bound, sign):
+            if integer:
+                return math.floor(bound) + 1 if sign > 0 else math.ceil(bound) - 1
+            return math.nextafter(bound, math.inf if sign > 0 else -math.inf)
+
+        lower = None
+        upper = None
+        minimum = s.get("minimum")
+        if isinstance(minimum, (int, float)) and not isinstance(minimum, bool):
+            lower = bump(minimum, 1) if s.get("exclusiveMinimum") is True else (
+                math.ceil(minimum) if integer else minimum
+            )
+        maximum = s.get("maximum")
+        if isinstance(maximum, (int, float)) and not isinstance(maximum, bool):
+            upper = bump(maximum, -1) if s.get("exclusiveMaximum") is True else (
+                math.floor(maximum) if integer else maximum
+            )
+        exclusive = s.get("exclusiveMinimum")
+        if isinstance(exclusive, (int, float)) and not isinstance(exclusive, bool):
+            bound = bump(exclusive, 1)
+            lower = bound if lower is None else max(lower, bound)
+        exclusive = s.get("exclusiveMaximum")
+        if isinstance(exclusive, (int, float)) and not isinstance(exclusive, bool):
+            bound = bump(exclusive, -1)
+            upper = bound if upper is None else min(upper, bound)
+        value = 0
+        if lower is not None and value < lower:
+            value = lower
+        if upper is not None and value > upper:
+            value = upper
+        return int(value) if integer else value
+    if "boolean" in types:
+        return False
+    return None
+
+
+def prune_to_schema(value, spec, root):
+    s = _resolve_safe(spec, root)
+    if isinstance(value, dict):
+        variants = effective_object_schemas(s, root)
+        if not variants:
+            return copy.deepcopy(value)
+        props = {}
+        for variant in variants:
+            props.update(obj(variant.get("properties")))
+        is_closed = all(v.get("additionalProperties") is False for v in variants)
+        extra = next(
+            (v.get("additionalProperties") for v in variants if isinstance(v.get("additionalProperties"), dict)),
+            None,
+        )
+        out = {}
+        for k, v in value.items():
+            if k in props:
+                out[k] = prune_to_schema(v, props[k], root)
+            elif not is_closed:
+                out[k] = prune_to_schema(v, extra, root) if extra is not None else copy.deepcopy(v)
+        if len(variants) == 1:
+            for rk in arr(variants[0].get("required")):
+                if rk not in out:
+                    sub = props.get(rk)
+                    out[rk] = build_schema_placeholder(True if sub is None else sub, root)
+        return out
+    if isinstance(value, list):
+        s = obj(s)
+        items = s.get("items")
+        out_list = (
+            [prune_to_schema(x, items, root) for x in value]
+            if items is not None
+            else copy.deepcopy(value)
+        )
+        minimum = s.get("minItems")
+        if (
+            isinstance(minimum, int)
+            and not isinstance(minimum, bool)
+            and 0 < minimum <= 64
+            and len(out_list) < minimum
+        ):
+            out_list += [
+                build_schema_placeholder(True if items is None else items, root)
+                for _ in range(minimum - len(out_list))
+            ]
+        return out_list
+    return copy.deepcopy(value)
+
+
+def downgrade_result(result, failures, schema, notes=None):
+    out = copy.deepcopy(result)
+    variant = select_object_variant(schema, out) or schema
+    set_status_alias(out, variant, True, notes, root=schema)
+    failures = unique(arr(failures))
+    expressed = False
+    vvariants = effective_object_schemas(variant, schema)
+    vprops = {}
+    for v in vvariants:
+        vprops.update(obj(v.get("properties")))
+    vclosed = bool(vvariants) and all(v.get("additionalProperties") is False for v in vvariants)
+
+    def vspec(k):
+        for v in vvariants:
+            props = obj(v.get("properties"))
+            if k in props:
+                return obj(_resolve_safe(props[k], schema))
+        return {}
+
+    def allows(spec, key):
+        variants = effective_object_schemas(spec, schema)
+        if not variants:
+            return False
+        return any(key in obj(v.get("properties")) for v in variants) or all(
+            v.get("additionalProperties") is not False for v in variants
+        )
+
+    def blocker_value(sub, existing=None):
+        types = schema_types(sub, schema) if sub is not None else []
+        if not types or "array" in types:
+            item = obj(sub).get("items") if isinstance(sub, dict) else None
+            item_types = schema_types(item, schema) if item is not None else []
+            if item_types and "string" not in item_types:
+                return None, False
+            return unique(arr(existing) + failures), True
+        if "string" in types:
+            text = "; ".join(map(str, failures))
+            if isinstance(existing, str) and existing:
+                text = existing + "; " + text
+            return text, True
+        return None, False
+
+    def record_for(item):
+        resolved = obj(_resolve_safe(item, schema)) if item is not None else {}
+        record = build_schema_placeholder(item, schema) if item is not None else {}
+        record = record if isinstance(record, dict) else {}
+        sub = obj(resolved.get("properties")).get("blocking_issues")
+        if sub is None:
+            sub = resolved.get("additionalProperties")
+        value, ok = blocker_value(sub)
+        if not ok:
+            return None
+        record["blocking_issues"] = value
+        return record
+
+    for k in ("uncertainty", "change_records", "blocking_issues"):
+        if vclosed and k not in vprops:
+            continue
+        spec = vspec(k)
+        types = schema_types(spec, schema)
+        v = out.get(k)
+        if k == "blocking_issues":
+            value, ok = blocker_value(spec, v)
+            if ok:
+                out[k] = value
+                expressed = True
+        elif isinstance(v, dict):
+            if allows(spec, "blocking_issues"):
+                sub = obj(spec.get("properties")).get("blocking_issues")
+                if sub is None:
+                    sub = spec.get("additionalProperties")
+                value, ok = blocker_value(sub, v.get("blocking_issues"))
+                if ok:
+                    v["blocking_issues"] = value
+                    expressed = True
+        elif isinstance(v, str):
+            if not types or "string" in types:
+                out[k] = v + " blocking_issues " + str(failures)
+                expressed = True
+        elif isinstance(v, list):
+            item = spec.get("items")
+            if item is None or allows(item, "blocking_issues"):
+                record = record_for(item)
+                if record is not None:
+                    out[k] = v + [record]
+                    expressed = True
+        elif "object" in types and allows(spec, "blocking_issues"):
+            record = record_for(spec)
+            if record is not None:
+                out[k] = record
+                expressed = True
+        elif not types or "array" in types:
+            item = spec.get("items")
+            if item is None or allows(item, "blocking_issues"):
+                record = record_for(item)
+                if record is not None:
+                    out[k] = arr(v) + [record]
+                    expressed = True
+    if not expressed and failures and notes is not None:
+        notes.append("contract_cannot_express_blockers")
+    return out
 
 
 def project_to_contract(contract, base, extra, overrides, notes):
@@ -1514,24 +1920,109 @@ def project_to_contract(contract, base, extra, overrides, notes):
             return {k: project(x) for k, x in v.items()}
         return v
 
-    out = copy.deepcopy(base) if not closed(contract) else {}
-    for k in properties(contract):
+    if contract is True:
+        out = copy.deepcopy(base)
+        out.update(project(obj(overrides)))
+        set_status_alias(out, contract)
+        return out
+    variant = select_object_variant(contract, data)
+    vprops = obj(variant.get("properties"))
+    vclosed = variant.get("additionalProperties") is False
+    out = copy.deepcopy(base) if not vclosed else {}
+    for k in vprops:
         if k in data and data[k] is not None:
-            out[k] = copy.deepcopy(data[k])
+            out[k] = prune_to_schema(data[k], vprops[k], contract)
+    for k, v in project(obj(overrides)).items():
+        if vclosed and k not in vprops:
+            notes.append("closed projection dropped " + k)
+            continue
+        out[k] = prune_to_schema(v, vprops[k], contract) if k in vprops else v
+    for k in arr(variant.get("required")):
+        if k in out and out[k] is not None:
+            continue
+        spec = _resolve_safe(vprops.get(k), contract)
+        types = schema_types(spec, contract)
+        if k in data and data[k] is None and ("null" in types or obj(spec).get("nullable") is True):
+            out[k] = None
+        elif k not in out:
+            out[k] = build_schema_placeholder(spec, contract)
     if "summary" in out:
-        spec = field(contract, "summary")
-        types = [spec.get("type")] + [
-            obj(t).get("type") for t in arr(spec.get("anyOf")) + arr(spec.get("oneOf"))
-        ]
-        if "string" in types and not isinstance(out["summary"], str):
-            out["summary"] = json.dumps(out["summary"], ensure_ascii=False)
-        elif "array" in types and not isinstance(out["summary"], list):
-            item = obj(spec.get("items")).get("type")
-            out["summary"] = [
-                json.dumps(out["summary"], ensure_ascii=False) if item == "string" else out["summary"]
-            ]
-        elif "object" in types and not isinstance(out["summary"], dict):
-            out["summary"] = {"text": out["summary"]}
-    out.update(project(obj(overrides)))
-    set_status_alias(out, contract)
+        spec = obj(_resolve_safe(vprops["summary"], contract)) if "summary" in vprops else {}
+        types = schema_types(spec, contract)
+        value = out["summary"]
+        current = (
+            "object"
+            if isinstance(value, dict)
+            else "array"
+            if isinstance(value, list)
+            else "string"
+            if isinstance(value, str)
+            else "null"
+            if value is None
+            else "boolean"
+            if isinstance(value, bool)
+            else "number"
+        )
+        if types and current not in types:
+            if "string" in types:
+                out["summary"] = json.dumps(value, ensure_ascii=False)
+            elif "array" in types:
+                item = obj(spec.get("items")).get("type")
+                out["summary"] = [
+                    json.dumps(value, ensure_ascii=False) if item == "string" else value
+                ]
+            elif "object" in types:
+                out["summary"] = {"text": value}
+    set_status_alias(out, variant or contract, False, notes, root=contract)
     return out
+
+
+def build_partial_result(contract, base, notes=None):
+    notes = [] if notes is None else notes
+    out = project_to_contract(contract, base, {}, {}, notes)
+    variant = select_object_variant(contract, out) or contract
+    set_status_alias(out, variant, True, notes, root=contract)
+    errors = validate_against_contract(out, contract, notes)
+    if errors:
+        placeholder = build_schema_placeholder(variant, contract)
+        if isinstance(placeholder, dict):
+            vprops = obj(variant.get("properties")) if isinstance(variant, dict) else {}
+            vclosed = isinstance(variant, dict) and variant.get("additionalProperties") is False
+
+            def implicated(key):
+                prefix = "$." + str(key)
+                return any(
+                    error == prefix
+                    or error.startswith(prefix + " ")
+                    or error.startswith(prefix + ".")
+                    or error.startswith(prefix + "[")
+                    for error in errors
+                )
+
+            for k, v in placeholder.items():
+                if k not in out:
+                    out[k] = v
+                elif implicated(k):
+                    spec = obj(_resolve_safe(vprops[k], contract)) if k in vprops else {}
+                    minimum = spec.get("minItems")
+                    if (
+                        isinstance(out[k], list)
+                        and isinstance(v, list)
+                        and isinstance(minimum, int)
+                        and not isinstance(minimum, bool)
+                        and 0 < minimum <= 64
+                        and len(out[k]) < minimum
+                        and not any(error.startswith("$." + str(k) + "[") for error in errors)
+                    ):
+                        out[k] = out[k] + v[len(out[k]):]
+                    else:
+                        out[k] = v
+            if vclosed:
+                for k in list(out):
+                    if k not in vprops:
+                        out.pop(k)
+            set_status_alias(out, variant, True, notes, root=contract)
+            retry = validate_against_contract(out, contract, notes)
+            if len(retry) < len(errors):
+                errors = retry
+    return out, errors

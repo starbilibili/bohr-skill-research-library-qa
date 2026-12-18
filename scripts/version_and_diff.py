@@ -510,7 +510,7 @@ def build(inv, pages, overlay):
             for key in ("title", "authors", "author", "year", "doi", "arxiv"):
                 if r.get(key):
                     d["metadata"].setdefault("authors" if key == "author" else key, r[key])
-    if overlay and not (arr(overlay) or arr(obj(overlay).get("overrides"))):
+    if overlay and not (isinstance(overlay, list) or isinstance(obj(overlay).get("overrides"), list)):
         rejected.append({"reason": "malformed overlay"})
     for review in arr(overlay) or arr(obj(overlay).get("overrides")):
         r = obj(review)

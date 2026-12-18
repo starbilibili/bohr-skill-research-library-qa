@@ -8,11 +8,18 @@
 
 ```sh
 python3 -B examples/run_minimal_demo.py
-python3 -B examples/run_minimal_demo.py --stdlib-only --dest ../demo-run
+python3 -B examples/run_minimal_demo.py --keep-out /tmp/s7-demo
+python3 -B examples/run_minimal_demo.py --stdlib-only --keep-out /tmp/s7-demo-stdlib
 python3 -B scripts/self_check.py
 ```
 
---dest 须指向不存在的目录，建议放在包外。演示默认在临时目录清理。对公开发布副本，移出示例运行目录后可用 --strict-github 核对链接和相对路径格式，另需匿名人工验证可达性。
+--keep-out 指向新建或已存在的空目录（建议放在包外），运行后保留 input/work/output 并在 JSON 中给出 kept_dir 与关键产物路径；--dest 仍兼容。不带参数时在临时目录运行并自动清理。对公开发布副本，可用 --strict-github 核对单行仓库链接，另需匿名人工验证可达性。
+
+## 3 步替换成自己的输入
+
+1. 准备三个互不嵌套的目录：输入 I（放 case.json、task.md 与获授权资料）、工作 W、输出 O。case.json 写 case_id、questions 与 output_contract。
+2. 运行 `python3 -B scripts/vault_inventory.py --input "$I" --case "$I/case.json" --task "$I/task.md" --work "$W" --output "$O"`，从 "$W/qa_draft_skeleton.json" 骨架出发逐句作答。
+3. 依次运行 version_and_diff、inspect_library、qa_auditor、contract_compiler、consistency_auditor（命令见下方六步执行），退出 0 即签发 complete。
 
 ## 六步执行
 
@@ -45,7 +52,7 @@ python3 -B scripts/consistency_auditor.py --case "$I/case.json" --work "$W" --ou
 
 ## 方法与维护
 
-- config 中两份 YAML 使用 JSON 子集，可扩充列名、状态识别和检索词表。同步更新 schemas、资源指南和合成验证后重新建索引。
+- **⚠️ config/*.yaml 实际由 json.loads 读取（JSON 子集），必须保持合法 JSON，不要改成缩进 YAML 或添加注释。** 可扩充列名、状态识别和检索词表，同步更新 schemas、资源指南和合成验证后重新建索引。
 - 可选 PDF 阅读器顺序为 PyMuPDF、Poppler pdftotext、pypdf、pdfminer.six、pdfplumber，使用环境已有版本，单次上限 30 秒。末级标准库解析常见流与 ToUnicode，不能解开真实密码保护或保证复杂版面顺序。仅依据提取的行引用，扫描件需另获文本层。
 - 版本匹配、段落相似度与检索属于启发式判断。近似标题、同名文件、歧义日期和数值的语义仍需人工核查。脚本不生成科学结论。
 - 契约支持本地引用、组合分支及常用类型、枚举、范围和长度约束。未支持的注解提示人工复核，非完整 JSON Schema 实现。必要时用 --projection 映射自定义字段。

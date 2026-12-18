@@ -136,14 +136,17 @@ def main():
     parser.add_argument("--filter", nargs="+")
     parser.add_argument("--page", type=int)
     parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--max-chars", type=int, default=6000)
     for key in ("include-references", "include-superseded"):
         parser.add_argument("--" + key, action="store_true")
     a = parser.parse_args()
+    if a.max_chars < 0:
+        parser.error("--max-chars must be >= 0 (0 disables the stdout budget)")
     w = a.work
     inv = load(w / "vault_inventory.json")
     g = load(w / "version_graph.json")
     chunks = readlines(w / "chunks.jsonl")
-    p = {k: v for k, v in vars(a).items() if k != "work"}
+    p = {k: v for k, v in vars(a).items() if k not in ("work", "max_chars")}
     try:
         result = retrieve(inv, g, chunks, p)
     except (re.error, ValueError) as e:
@@ -154,9 +157,34 @@ def main():
             questions = extract_case({"questions": questions}, Path(a.task).read_text("utf-8-sig"))[0]
         write(a.questions_out, questions)
         result["questions"] = questions
-    write(w / "searches" / (signature(result) + ".json"), result)
+    saved_sha256 = signature(result)
+    search_path = w / "searches" / (saved_sha256 + ".json")
+    write(search_path, result)
     TraceLogger(w).log("library_search", result, signature([g, chunks]), p, scope=result["retrieval_scope"])
-    print(json.dumps(result, ensure_ascii=False))
+    text = json.dumps(result, ensure_ascii=False)
+    if a.max_chars == 0 or len(text) <= a.max_chars:
+        print(text)
+        return
+    hits = result.get("hits")
+    envelope = dict(
+        truncated=True,
+        saved_path="searches/" + saved_sha256 + ".json",
+        saved_sha256=saved_sha256,
+        total=result.get("total", 0),
+        returned=len(hits) if isinstance(hits, list) else result.get("total", 0),
+        preview=text,
+    )
+    while True:
+        serialized = json.dumps(envelope, ensure_ascii=False)
+        if len(serialized) <= a.max_chars:
+            break
+        if not envelope["preview"]:
+            envelope = dict(truncated=True, saved_path=envelope["saved_path"])
+            serialized = json.dumps(envelope, ensure_ascii=False)
+            break
+        excess = len(serialized) - a.max_chars
+        envelope["preview"] = envelope["preview"][: max(0, len(envelope["preview"]) - excess - 8)]
+    print(serialized)
 
 
 if __name__ == "__main__":
