@@ -21,7 +21,21 @@ python3 -B scripts/self_check.py
 2. 运行 `python3 -B scripts/vault_inventory.py --input "$I" --case "$I/case.json" --task "$I/task.md" --work "$W" --output "$O"`，从 "$W/qa_draft_skeleton.json" 骨架出发逐句作答。
 3. 依次运行 version_and_diff、inspect_library、qa_auditor、contract_compiler、consistency_auditor（命令见下方六步执行），退出 0 即签发 complete。
 
-## 六步执行
+## 单入口执行（Card A 推荐）
+
+推荐使用单入口状态机 `scripts/skill_runner.py`（支持 `bootstrap`、`inventory --bootstrap`、`inspect` 分页、`plan --emit-skeleton`、`reconcile`、`compile`、`audit`、`status` 与 `run-auto --resume-from`），下方分步脚本亦保持向后兼容：
+
+```sh
+I=/input
+W=/app/work
+O=/app/output
+python3 -B scripts/skill_runner.py inventory --bootstrap --work "$W" --input "$I" --output "$O" --case "$I/case.json"
+python3 -B scripts/skill_runner.py inspect --work "$W" --skeleton-hints
+# 撰写 $W/qa_draft.json（可选 $W/review_overlay.json）后一键完结：
+python3 -B scripts/skill_runner.py run-auto --work "$W" --resume-from execute --payload "$W/qa_draft.json"
+```
+
+## 六步执行（兼容分脚本）
 
 平台安装入口为 /skills/weekly-skill/SKILL.md。以下从包根目录运行，工作区由调用者独占。
 先读实际任务、问题与契约，逐句起草的字段和异常处理见 SKILL.md。

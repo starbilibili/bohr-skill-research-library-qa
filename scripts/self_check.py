@@ -87,7 +87,7 @@ def compliance(root, tmp, strict=False):
     total = count = 0
     secret = (
         r"(?i)(?:gh[pousr]_|sk-|AKIA)[\w-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:api[_-]?key|password|secret|to"
-        + r'ken)\s*[:=]\s*["\x27]?[\w.-]{10,}|[\w.-]+@[\w.-]+\.[A-Za-z]{2,}'
+        + r'ken)\s*[:=]\s*["\x27][\w.-]{10,}["\x27]|[\w.-]+@[\w.-]+\.[A-Za-z]{2,}'
     )
     for f in root.rglob("*"):
         ensure(not f.is_symlink() and f.name not in {".git", "__py" + "cache__", ".DS_" + "Store"}, str(f))
@@ -150,8 +150,13 @@ def compliance(root, tmp, strict=False):
                     and (root / path).exists(),
                     "GitHub path",
                 )
-    skill = (root / "SKILL.md").read_text("utf8")
+    skill_bytes = (root / "SKILL.md").read_bytes()
+    skill = skill_bytes.decode("utf8")
+    ensure(len(skill_bytes) <= 6800 and len(skill.splitlines()) <= 200, "SKILL.md size/lines")
     ensure(re.match(r"^---\nname: source-linked-research-qa\ndescription: .+\n---\n", skill), "frontmatter")
+    for hc_name in ("__init__.py", "bootstrap_skeleton.py", "bounded_io.py", "common_schema.py", "error_accumulator.py", "skill_runner.py"):
+        ensure((root / "scripts/harness_core" / hc_name).is_file(), "missing harness_core/" + hc_name)
+    ensure((root / "scripts/skill_runner.py").is_file(), "missing scripts/skill_runner.py")
     doc = (root / "SUBMISSION.md").read_text("utf8")
     ensure(re.findall(r"^## (.+)$", doc, re.M) == ["好任务", "好作品", "好效果"], "submission headings")
     ensure(

@@ -763,7 +763,7 @@ def materialize(output, inv, g, mode):
                 dest = safe(output, row["destination"])
                 apply_operation(row, src, dest, row["sha256"], mode, journal, path)
         finally:
-            write(safe(output, "_audit/operations.jsonl"), lines(journal["operations"].values()))
+            write(safe(output, "_audit/operations.json"), lines(journal["operations"].values()))
         write(
             safe(output, "_index/manifest.csv"),
             csv_text(
@@ -811,7 +811,7 @@ def main():
         with locked(output):
             report = rollback(output, False)
             journal = load(safe(output, "_index/transactions.json"))
-            write(safe(output, "_audit/operations.jsonl"), lines(journal["operations"].values()))
+            write(safe(output, "_audit/operations.json"), lines(journal["operations"].values()))
             write(safe(output, "_audit/rollback.json"), report)
         print(report)
         return 2 if report["issues"] else 0
@@ -824,7 +824,7 @@ def main():
         write(w / "overlay.json", {})
     g, chunks = build(inv, load(w / "pages.json"), load(w / "overlay.json"))
     write(w / "version_graph.json", g)
-    write(w / "chunks.jsonl", lines(chunks))
+    write(w / "chunks.json", chunks)
     summarize(w, inv, g["documents"])
     TraceLogger(w).log("version_and_diff", g, signature(inv), vars(a))
     if a.materialize:

@@ -136,7 +136,7 @@ def main():
     parser.add_argument("--filter", nargs="+")
     parser.add_argument("--page", type=int)
     parser.add_argument("--limit", type=int, default=20)
-    parser.add_argument("--max-chars", type=int, default=6000)
+    parser.add_argument("--max-chars", type=int, default=3200)
     for key in ("include-references", "include-superseded"):
         parser.add_argument("--" + key, action="store_true")
     a = parser.parse_args()
@@ -145,7 +145,7 @@ def main():
     w = a.work
     inv = load(w / "vault_inventory.json")
     g = load(w / "version_graph.json")
-    chunks = readlines(w / "chunks.jsonl")
+    chunks = readlines(w / "chunks.json")
     p = {k: v for k, v in vars(a).items() if k not in ("work", "max_chars")}
     try:
         result = retrieve(inv, g, chunks, p)
@@ -162,7 +162,8 @@ def main():
     write(search_path, result)
     TraceLogger(w).log("library_search", result, signature([g, chunks]), p, scope=result["retrieval_scope"])
     text = json.dumps(result, ensure_ascii=False)
-    if a.max_chars == 0 or len(text) <= a.max_chars:
+    budget = min(3200, a.max_chars) if a.max_chars > 0 else 0
+    if budget == 0 or len(text) <= budget:
         print(text)
         return
     hits = result.get("hits")
@@ -176,13 +177,13 @@ def main():
     )
     while True:
         serialized = json.dumps(envelope, ensure_ascii=False)
-        if len(serialized) <= a.max_chars:
+        if len(serialized) <= budget:
             break
         if not envelope["preview"]:
             envelope = dict(truncated=True, saved_path=envelope["saved_path"])
             serialized = json.dumps(envelope, ensure_ascii=False)
             break
-        excess = len(serialized) - a.max_chars
+        excess = len(serialized) - budget
         envelope["preview"] = envelope["preview"][: max(0, len(envelope["preview"]) - excess - 8)]
     print(serialized)
 

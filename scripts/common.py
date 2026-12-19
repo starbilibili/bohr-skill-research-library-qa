@@ -41,8 +41,15 @@ def uid(*values):
     return digest(json.dumps(values, ensure_ascii=False, sort_keys=True).encode())[:20]
 
 
-def dump(obj):
+def _serialize_json(obj):
     return json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+
+
+def parse_json_arg(raw):
+    text = str(raw or "").strip()
+    if text.startswith("{") or text.startswith("["):
+        return json.loads(text)
+    return load(raw)
 
 
 def load(path):
@@ -65,7 +72,7 @@ def write(path, obj):
     with tempfile.NamedTemporaryFile(
         "w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
     ) as f:
-        f.write(obj if isinstance(obj, str) else dump(obj))
+        f.write(obj if isinstance(obj, str) else _serialize_json(obj))
     try:
         os.chmod(f.name, 0o644)
     except OSError:
@@ -878,11 +885,17 @@ def signature(value):
 
 
 def lines(rows):
-    return "".join(json.dumps(x, ensure_ascii=False, default=str) + "\n" for x in rows)
+    return json.dumps(list(rows), ensure_ascii=False, indent=2, allow_nan=False, default=str) + "\n"
 
 
 def readlines(path):
-    return [json.loads(x) for x in Path(path).read_text("utf8").splitlines() if x.strip()]
+    text = Path(path).read_text("utf-8-sig").strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        data = json.loads(text)
+        return data if isinstance(data, list) else [data]
+    return [json.loads(x) for x in text.splitlines() if x.strip()]
 
 
 def csv_text(rows, keys):
@@ -916,13 +929,15 @@ class TraceLogger:
             time=time.time(),
             **more,
         )
-        path = self.work / "tool_trace.jsonl"
+        path = self.work / "tool_trace_log.json"
         with (self.work / ".trace.lock").open("a+b") as lock:
             if os.name == "posix":
                 import fcntl
 
                 fcntl.flock(lock, fcntl.LOCK_EX)
-            write(path, (path.read_bytes() if path.exists() else b"") + lines([row]).encode())
+            rows = readlines(path) if path.is_file() else []
+            rows.append(json.loads(json.dumps(row, ensure_ascii=False, default=str)))
+            write(path, rows)
         return row
 
 
@@ -1015,6 +1030,8 @@ def extract_pdf(path, stdlib_only=False):
                     )
                     if consider(out, name):
                         break
+                except subprocess.TimeoutExpired:
+                    issues.append(name + "_timeout")
                 except (subprocess.SubprocessError, OSError):
                     pass
         try:
@@ -2026,3 +2043,156 @@ def build_partial_result(contract, base, notes=None):
             if len(retry) < len(errors):
                 errors = retry
     return out, errors
+
+# --- S18-ported prose numeric & multi-citation non-implication helpers ---
+_PROSE_LABELS = {
+    "files": "文件(?:数|项)?|资料|documents|files",
+    "lineages": "谱系|版本族|lineages",
+    "conflicts": "冲突|conflicts",
+    "questions": "问题|待答问题|questions",
+    "claims": "论断|陈述|claims",
+    "citations": "引句|引用|citations|sources",
+}
+_PROSE_LABEL_KEYS = list(_PROSE_LABELS)
+_PROSE_CACHE = None
+_HAS_DIGIT_PROSE = re.compile(r"\d")
+_ANCHOR_RE = re.compile(r"\[[A-Za-z0-9_.-]+:[^\]\s]+\]")
+_SKIP_PROSE_KEYS = frozenset(
+    {
+        "doc_id",
+        "version_id",
+        "anchor",
+        "quote",
+        "path",
+        "sha256",
+        "question_id",
+        "id",
+        "statement_id",
+        "case_id",
+        "advisory_issues",
+        "blocking_issues",
+    }
+)
+
+
+def _prose_init():
+    global _PROSE_CACHE
+    if _PROSE_CACHE is None:
+        name_parts = []
+        for idx, (key, label) in enumerate(_PROSE_LABELS.items()):
+            name_parts.append(f"(?P<k_{idx}>(?i:{key})|{label})")
+        names = "|".join(name_parts)
+        scientific = (
+            r"(?im)^[ \t]*\d+\.[ \t]+|"
+            r"10\.\d{4,9}/[^\s，。；]+|"
+            r"(?:https?://[^\s]+|arxiv|pmc(?:id)?|pmid)\s*[:#]?\s*[\d.]+(?:v\d+)?|"
+            r"(?:\bv|UTF-|SHA-|Python\s+|Gate\s+|Step\s+|(?:Section|Page|Table|Domain|Figure|Item|para|line)\s*)\d+(?:\.\d+)*(?:-\d+)?|"
+            r"(?:条款|条目|规则|步骤|阶段|维度|章节|门禁|表|图)\s*\d+(?:\.\d+)*|"
+            r"第\s*\d+\s*[章节页步项条]|(?:页|表|图)\s*\d+|"
+            r"(?<![a-z_])(?:n|p|alpha|α|r|R2)\s*[<>=≤≥:≈]+\s*(?:\d*\.)?\d+%?|"
+            r"\b\d+\s*/\s*\d+\b"
+        )
+        _PROSE_CACHE = (
+            re.compile(r"(?<!\d)(\d{4})[-年/](\d{1,2})(?:[-月/](\d{1,2})日?|月)?(?!\d)"),
+            re.compile(r"(?i)(?<!\d)(?:19|20)\d{2}\s*(?:[-–—至]|vs\.?)\s*(?:19|20)\d{2}(?!\d)"),
+            re.compile(scientific),
+            re.compile(r"(?<=[;；])[ \t]*\d{1,3}\.[ \t]+"),
+            re.compile(r"(?:^|(?<=[;；\s]))\d{1,2}\)[ \t]+", flags=re.M),
+            re.compile(r"(?i)\b(?:Q|S|D|L|P|C|F|G|E|R|W|O)\d+(?:-E\d+)?\b"),
+            re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]{2,}(?:(?:-[A-Za-z0-9]+)*-\d+[A-Za-z0-9_-]*|\d+[A-Za-z0-9_-]*)(?![A-Za-z0-9_])"),
+            re.compile(r"\b(?:19|20)\d{2}\b"),
+            re.compile(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?![A-Za-z0-9_.])"),
+            re.compile(rf"(?:{names})[总一共数量计为有:：=是了 \t]*(?P<val>\d+)"),
+            re.compile(rf"(?P<val>\d+)[ \t]*(?:篇|条|个|项|份|题)?[ \t]*(?:{names})"),
+        )
+    return _PROSE_CACHE
+
+
+def extract_verified_numbers(rows, extra_texts=()):
+    nums = set()
+    for row in rows:
+        txt = row.get("text", "") if isinstance(row, dict) else str(row)
+        nums.update(re.findall(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?![A-Za-z0-9_.])", txt))
+    for txt in extra_texts:
+        if isinstance(txt, str):
+            nums.update(re.findall(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?![A-Za-z0-9_.])", txt))
+    return nums
+
+
+def without_quotes(text, quotes):
+    for q in quotes:
+        if q and not q.strip().isdigit():
+            pattern = (r"(?<!\d)" if q[0].isdigit() else "") + re.escape(q)
+            text = re.sub(pattern + (r"(?!\d)" if q[-1].isdigit() else ""), " ", text)
+    return text
+
+
+def verify_prose_numbers(text, counts=None, quotes=(), verified=()):
+    if not isinstance(text, str) or not _HAS_DIGIT_PROSE.search(text):
+        return []
+    counts = counts or {}
+    text = without_quotes(text, quotes)
+    text = _ANCHOR_RE.sub(" ", text)
+    if not _HAS_DIGIT_PROSE.search(text):
+        return []
+    (
+        _date_re, _yrange_re, _sci_re, _semi_re, _paren_re,
+        _id_re, _alnum_re, _year_re, _dig_re, _fwd_re, _rev_re,
+    ) = _prose_init()
+    import datetime
+
+    errors = []
+
+    def check_date(m):
+        try:
+            datetime.date(int(m[1]), int(m[2]), int(m[3] or 1))
+            return " "
+        except ValueError:
+            errors.append("invalid date " + m[0])
+            return " "
+
+    text = _date_re.sub(check_date, text)
+    text = _yrange_re.sub(" ", text)
+    text = _sci_re.sub(" ", text)
+    text = _semi_re.sub(" ", text)
+    text = _paren_re.sub(" ", text)
+    text = _id_re.sub(" ", text)
+    text = _alnum_re.sub(" ", text)
+
+    def check_lbl(m):
+        g = m.lastgroup
+        if not g or g[0] != "k":
+            g = next(k for k, v in m.groupdict().items() if v is not None and k[0] == "k")
+        key = _PROSE_LABEL_KEYS[int(g[2:])]
+        val = m["val"]
+        if key in counts and int(val) != counts[key] and val not in verified:
+            errors.append(m[0])
+        elif key not in counts and counts and val not in verified:
+            errors.append(m[0])
+        return " "
+
+    if counts:
+        text = _fwd_re.sub(check_lbl, text)
+        text = _rev_re.sub(check_lbl, text)
+    text = _year_re.sub(" ", text)
+    quoted = {q.strip() for q in quotes if q and q.strip().isdigit()}
+    vset = {str(x) for x in verified}
+    for n in _dig_re.findall(text):
+        if n not in vset and n not in quoted:
+            errors.append("unverified number " + n)
+    return errors
+
+
+def verify_prose_tree(value, counts=None, quotes=(), verified=(), key=""):
+    if key in _SKIP_PROSE_KEYS or key.endswith("_quote"):
+        return []
+    errs = []
+    if isinstance(value, dict):
+        for k, v in value.items():
+            errs.extend(verify_prose_tree(v, counts, quotes, verified, k))
+    elif isinstance(value, list):
+        for x in value:
+            errs.extend(verify_prose_tree(x, counts, quotes, verified, key))
+    elif isinstance(value, str):
+        errs.extend(verify_prose_numbers(value, counts, quotes, verified))
+    return errs

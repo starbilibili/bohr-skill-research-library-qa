@@ -5,12 +5,16 @@ import re
 import stat
 from pathlib import Path
 
+from harness_core.bounded_io import compile_final_reply_brief, now_utc_iso
 from common import (
     ROOT,
     TraceLogger,
     build_partial_result,
+    arr,
     digest,
     discover_output_contract,
+    effective_object_schemas,
+    properties,
     extract_pdf,
     hashfile,
     lines,
@@ -450,7 +454,17 @@ def inventory(a):
         dict(stage="pending_inventory", errors=boot_errors, notes=bootstrap_notes),
     )
     controls = {case, root / "case.json", root / "task.md", task}
-    exclude = sorted({Path(p).as_posix() for p in a.exclude})
+    norm_ex = []
+    for raw_ex in a.exclude:
+        ep = Path(raw_ex)
+        try:
+            if ep.is_absolute():
+                norm_ex.append(ep.resolve().relative_to(root.resolve()).as_posix())
+                continue
+        except ValueError:
+            pass
+        norm_ex.append(ep.as_posix().lstrip("./") or ".")
+    exclude = sorted(set(norm_ex))
     files, dirs, blocks, notes = scan(root, controls, exclude)
     if not qs:
         notes.append("no_questions_extracted")
@@ -529,7 +543,14 @@ def inventory(a):
     if not any(d["status"] == "ok" for d in files):
         blocks.append("no_readable_files")
     for name in declared:
-        if not any(d["path"] == name or Path(d["path"]).name == name for d in files):
+        norm_name = Path(name).as_posix().lstrip("./")
+        if any(
+            ex != "."
+            and (norm_name == ex or norm_name.startswith(ex.rstrip("/") + "/") or Path(norm_name).name == ex)
+            for ex in exclude
+        ):
+            notes.append("excluded_declared:" + name)
+        elif not any(d["path"] == name or Path(d["path"]).name == name for d in files):
             blocks.append("declared_missing:" + name)
     hashes = {}
     for d in files:
@@ -561,7 +582,7 @@ def inventory(a):
     write(w / "pages.json", page_index)
     inv["pages_sha256"] = hashfile(w / "pages.json")
     write(w / "vault_inventory.json", inv)
-    write(w / "chunks.jsonl", lines(chunks))
+    write(w / "chunks.json", chunks)
     summarize(w, inv, files)
     write(w / "extracted_questions.json", qs)
     write(w / "qa_draft_skeleton.json", {"answers": skeleton})
@@ -579,7 +600,6 @@ def inventory(a):
         ),
         answers=skeleton,
         sources=[],
-        library_manifest=files,
         uncertainty=dict(blocking_issues=blocks + ["pending audit"], advisory_issues=notes),
         change_records=[
             dict(
@@ -590,12 +610,51 @@ def inventory(a):
             )
         ],
     )
+    schema_props = properties(schema) if isinstance(schema, dict) else {}
+    schema_reqs = set()
+    if isinstance(schema, dict):
+        for v in effective_object_schemas(schema):
+            schema_reqs.update(arr(v.get("required")))
+    if "library_manifest" in schema_props or "library_manifest" in schema_reqs:
+        final_base["library_manifest"] = (
+            [
+                {k: d[k] for k in ("doc_id", "path", "version_id", "version_status", "status") if k in d}
+                for d in files[:20]
+            ]
+            if len(files) > 20
+            else files
+        )
     final_base["answers"] = pad_contract_answers(schema, final_base, bootstrap_notes)
     partial, boot_errors = build_partial_result(schema, final_base, bootstrap_notes)
     write(o / "result.json", partial)
     write(
         w / "bootstrap_validation.json",
         dict(stage="inventory", errors=boot_errors, notes=bootstrap_notes),
+    )
+    write(
+        w / "partial_diagnostics.json",
+        dict(
+            case_id=cid,
+            status="partial",
+            internal_status="partial",
+            stage="inventory",
+            blocking_issues=blocks + ["pending audit"],
+            advisory_issues=notes,
+            uncomputed_required_fields=["qa_audit", "gate_report"],
+            updated_at=now_utc_iso(),
+        ),
+    )
+    write(
+        o / "final_reply_brief.md",
+        compile_final_reply_brief(
+            status="partial",
+            deliverables=["result.json"],
+            findings=[f"已完成 {len(files)} 项资料盘点与 {len(qs)} 题骨架生成，待核验与编译。"],
+            warnings_or_gaps=blocks or notes or ["待完成 qa_auditor 与 consistency_auditor。"],
+            next_cmd="python3 -B \"$S/scripts/skill_runner.py\" plan --work \"$W\" --emit-skeleton",
+            max_tokens=400,
+            max_chars=880,
+        ),
     )
     TraceLogger(w).log("vault_inventory", inv, inv["case_sha256"], vars(a))
     print(len(files), "files", len(qs), "questions", blocks)

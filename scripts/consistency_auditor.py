@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 
 from common import (
+    _serialize_json,
+    arr,
     closed,
     discover_output_contract,
     hashfile,
@@ -18,6 +20,8 @@ from common import (
     write,
 )
 from contract_compiler import compile_candidate, csvs, downgrade
+from harness_core.bounded_io import BRIEF_MAX_TOKENS, compile_final_reply_brief, estimate_tokens, now_utc_iso
+from harness_core.skill_runner import StateManager
 from inspect_library import retrieve
 from qa_auditor import audit, cell
 from vault_inventory import scan
@@ -30,8 +34,25 @@ def require(condition, msg):
 
 
 def signed_brief(c, report):
-    suffix = "\n\n".join(report["blocking_issues"])
-    return "**" + report["status"] + "**\n\n" + c["brief"] + suffix + "\n"
+    status = report.get("status", "partial")
+    findings = arr(c.get("brief_findings")) or [
+        ln[2:].strip() for ln in str(c.get("brief") or "").splitlines() if ln.startswith("- ")
+    ]
+    gaps = arr(report.get("blocking_issues")) or arr(c.get("brief_warnings")) or arr(c.get("advisory_issues"))
+    next_cmd = (
+        ""
+        if status == "complete"
+        else "python3 -B \"$S/scripts/skill_runner.py\" audit --work \"$W\" --case \"$I/case.json\" --output \"$O\""
+    )
+    return compile_final_reply_brief(
+        status=status,
+        deliverables=["result.json", "qa_report.md", "evidence_citations.csv", "library_manifest.csv", "tool_trace.json"],
+        findings=findings,
+        warnings_or_gaps=gaps,
+        next_cmd=next_cmd,
+        max_tokens=BRIEF_MAX_TOKENS,
+        max_chars=880,
+    )
 
 
 def check(w, o, case_path):
@@ -56,7 +77,7 @@ def check(w, o, case_path):
         inv = load(w / "vault_inventory.json")
         g = load(w / "version_graph.json")
         qa = load(w / "qa_audit.json")
-        chunks = readlines(w / "chunks.jsonl")
+        chunks = readlines(w / "chunks.json")
 
         def inventory():
             for name, file in [
@@ -108,16 +129,29 @@ def check(w, o, case_path):
                 not any(x.startswith("protected projection") for x in c["blocking_issues"]),
                 "reserved projection",
             )
+            rebuilt = compile_candidate(w, case, **c["params"])
+            compacted = set(arr(rebuilt.get("compacted_fields")))
+            require(bool(c.get("offloaded", False)) == bool(rebuilt.get("offloaded", False)), "offload flag mismatch")
+            require(arr(c.get("compacted_fields")) == arr(rebuilt.get("compacted_fields")), "compacted fields mismatch")
+            require(len(_serialize_json(result).encode("utf-8")) <= 72000, "result size exceeds 72000 bytes")
+            full_result = None
+            if rebuilt.get("offloaded"):
+                full_path = o / "_index" / "result_full.json"
+                require(full_path.is_file(), "missing result_full.json")
+                full_result = load(full_path)
             for key, expected in [
                 ("answers", qa["answers"]),
                 ("sources", qa["citations"]),
                 ("uncertainty", c["uncertainty"]),
             ]:
-                if key in result:
+                if key in compacted and full_result is not None:
+                    if key in full_result:
+                        require(full_result[key] == expected, "audited field drift " + key)
+                elif key in result:
                     require(result[key] == expected, "audited field drift " + key)
             if not closed(schema) or "case_id" in properties(schema):
                 require(result.get("case_id") == inv["case_id"], "case_id")
-            require(compile_candidate(w, case, **c["params"])["result"] == result, "projection mismatch")
+            require(rebuilt["result"] == result, "projection mismatch")
             on_disk = load(o / "result.json")
             require(
                 on_disk in (result, downgrade(result, c["blocking_issues"] + ["pending gates"], schema))
@@ -159,7 +193,7 @@ def check(w, o, case_path):
         gate(6, report)
 
         def trace():
-            logged = readlines(w / "tool_trace.jsonl")
+            logged = readlines(w / "tool_trace_log.json")
             rows = load(o / "tool_trace.json")
             require(rows and logged[: len(rows)] == rows, "trace prefix")
             require(
@@ -205,10 +239,12 @@ def check(w, o, case_path):
             allowed = [c["brief"]]
             if (w / "gate_report.json").is_file():
                 allowed.append(signed_brief(c, load(w / "gate_report.json")))
+            on_disk = (o / "final_reply_brief.md").read_text("utf8")
             require(
                 c["uncertainty"]
                 and c["brief"].strip()
-                and (o / "final_reply_brief.md").read_text("utf8") in allowed,
+                and on_disk in allowed
+                and estimate_tokens(on_disk) <= BRIEF_MAX_TOKENS,
                 "missing uncertainty or brief",
             )
             require(not c["blocking_issues"] and not inv["blocking_issues"], str(c["blocking_issues"]))
@@ -244,6 +280,37 @@ def check(w, o, case_path):
     if isinstance(obj(c).get("brief"), str):
         write(o / "final_reply_brief.md", signed_brief(c, report))
     write(w / "gate_report.json", report)
+    write(
+        w / "partial_diagnostics.json",
+        dict(
+            case_id=obj(c).get("case_id") or result.get("case_id"),
+            status="partial" if issues else "complete",
+            internal_status="partial" if issues else "complete",
+            stage="audit_blocked" if issues else "complete",
+            blocking_issues=issues,
+            advisory_issues=report["advisory_issues"],
+            uncomputed_required_fields=["gate_report"] if issues else [],
+            updated_at=now_utc_iso(),
+        ),
+    )
+    mgr = StateManager(w)
+    if mgr.exists():
+        st = mgr.load()
+        st["status"] = "partial" if issues else "complete"
+        st["current_step"] = "audit"
+        st["failed_step"] = "audit" if issues else None
+        st["blocking_issues"] = issues[:25]
+        st["advisory_issues"] = report["advisory_issues"][:20]
+        if not issues:
+            done = list(st.get("completed_steps") or [])
+            if "audit" not in done:
+                done.append("audit")
+            st["completed_steps"] = done
+            st["next_cmd"] = ""
+            st["resume_from_hint"] = "audit"
+        else:
+            st["resume_from_hint"] = "audit"
+        mgr.save(st)
     print(report["status"], issues)
     return 2 if issues else 0
 
