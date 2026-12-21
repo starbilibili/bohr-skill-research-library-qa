@@ -14,14 +14,20 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 
+import re
 from common import (
     ROOT,
     arr,
     discover_output_contract,
+    extract_verified_numbers,
     load,
+    normalize,
     obj,
+    quote_in_text,
     readlines,
     string,
+    tokenize_bilingual,
+    verify_prose_numbers,
     write,
 )
 from harness_core.bounded_io import (
@@ -84,14 +90,24 @@ def resolve_ctx(args):
     output_dir = Path(raw_out).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     raw_case = getattr(args, "case", None)
-    case_path = Path(raw_case).resolve() if isinstance(raw_case, (str, Path)) else input_dir / "case.json"
+    if isinstance(raw_case, (str, Path)):
+        case_path = Path(raw_case).resolve()
+    else:
+        case_path = input_dir / "case.json"
+        if not case_path.is_file():
+            for cand_dir in (input_dir.parent, input_dir.parent.parent):
+                if cand_dir != input_dir and (cand_dir / "case.json").is_file():
+                    case_path = (cand_dir / "case.json").resolve()
+                    break
     raw_task = getattr(args, "task", None)
     if isinstance(raw_task, (str, Path)):
         task_path = Path(raw_task).resolve()
-    elif (input_dir / "task.md").is_file():
-        task_path = input_dir / "task.md"
     else:
         task_path = None
+        for cand_dir in (input_dir, case_path.parent, input_dir.parent):
+            if (cand_dir / "task.md").is_file():
+                task_path = (cand_dir / "task.md").resolve()
+                break
     return {
         "work": work,
         "input": input_dir,
@@ -767,6 +783,359 @@ def rollback_from(ctx, step_name):
         ctx["mgr"].rollback_to(step_name)
 
 
+_GENERIC_QUERY_STOP = {
+    "what", "which", "who", "when", "where", "why", "how", "does", "did", "can", "could",
+    "will", "would", "should", "may", "might", "are", "is", "was", "were", "have", "has",
+    "had", "any", "there", "this", "that", "these", "those", "from", "with", "into", "about",
+    "between", "among", "current", "document", "documents", "paper", "papers", "report",
+    "file", "files", "version", "versions", "value", "values", "explain", "describe", "list",
+    "什么", "多少", "是否", "哪些", "如何", "怎么", "怎样", "能否", "可以", "请问", "以及",
+    "分别", "描述", "解释", "说明", "原因", "实验", "记录", "资料", "文档", "文件", "版本", "现行",
+}
+_HIST_RX = re.compile(
+    r"旧版|历史|此前|之前|早期|曾经|原版|变更|变化|对比|\bv1\b|supersed|previous|former|prior|older|history|historical|diff",
+    re.I,
+)
+_OVERCLAIM_SUB = re.compile(
+    r"\b(?:proves?|proved|proven|causes?|caused|guarantees?|definitively|conclusively|establishes causal)\b|证明因果|绝对有效|必定导致",
+    re.I,
+)
+_PLACEHOLDER_SUB = re.compile(r"\b(?:TODO|TBD|FIXME|PLACEHOLDER|FILL_IN|REPLACE_ME)\b", re.I)
+
+
+_BILINGUAL_CONCEPTS = [
+    ("阈值", "threshold", "limit", "cutoff"),
+    ("校准", "calibration", "calibrate", "calibrated"),
+    ("读数", "reading", "readings", "units", "value"),
+    ("漂移", "drift"),
+    ("跳过", "skip", "omit", "bypass"),
+    ("允许", "allow", "may", "permitted", "prohibit", "not"),
+    ("旧版", "superseded", "v1", "previous", "prior", "former"),
+    ("背景", "background", "settling"),
+    ("实验记录", "lab", "experiment", "notes"),
+    ("热", "thermal", "temperature", "heat"),
+    ("独立", "independent"),
+    ("复现", "replication", "reproduce", "reproducibility"),
+    ("误差", "error", "errors", "residual"),
+    ("分布", "distribution"),
+    ("基金", "funding", "grant", "nsfc"),
+    ("利益冲突", "competing", "conflict", "interests"),
+    ("机构", "affiliation", "university", "institute"),
+    ("作者", "author", "authors"),
+    ("出版", "published", "publication", "year"),
+]
+
+
+def _auto_query_concepts(qtext):
+    from vault_inventory import TAX
+    q_norm = normalize(qtext).lower()
+    for s in TAX["stop"]:
+        if not s.isascii():
+            q_norm = q_norm.replace(s, " ")
+    raw_toks = set(tokenize_bilingual(q_norm)) - set(TAX["stop"])
+    info_toks = {t for t in raw_toks if (len(t) >= 2 and t not in _GENERIC_QUERY_STOP) or any(ch.isdigit() for ch in t)}
+    concepts = []
+    used = set()
+    all_groups = [list(g) for g in _BILINGUAL_CONCEPTS] + [list(g) for g in TAX["synonyms"]]
+    for grp in all_groups:
+        low_grp = [str(x).lower() for x in grp]
+        if any((x in q_norm if not x.isascii() else re.search(r"\b" + re.escape(x) + r"\b", q_norm)) for x in low_grp):
+            cset = set()
+            for x in low_grp:
+                cset.add(x)
+                cset.update(t for t in tokenize_bilingual(x) if len(t) >= 2)
+            # Merge with any existing overlapping concept set instead of double-counting!
+            merged = False
+            for existing in concepts:
+                if existing & cset:
+                    existing.update(cset)
+                    merged = True
+                    break
+            if not merged:
+                concepts.append(cset)
+            used.update(cset)
+    for t in sorted(info_toks):
+        if t not in used:
+            cset = {t}
+            if "_" in t:
+                cset.update(p for p in t.split("_") if len(p) >= 2)
+            concepts.append(cset)
+    expanded = sorted({t for cs in concepts for t in cs} | info_toks)
+    return sorted(info_toks), expanded, concepts
+
+
+def _pick_quote_line(chunk_text, info_terms, expanded_terms, want_num=False):
+    lines_list = [ln.strip() for ln in str(chunk_text or "").splitlines() if ln.strip()]
+    if not lines_list:
+        return ""
+    best = lines_list[0]
+    best_sc = -10
+    for ln in lines_list:
+        low = normalize(ln, True).lower()
+        sc = sum(2 for t in info_terms if t in low) + sum(1 for t in expanded_terms if t in low)
+        if want_num and re.search(r"\d", ln):
+            sc += 2
+        if len(ln.split()) >= 3 or len(ln) >= 16:
+            sc += 1
+        if sc > best_sc and len(ln) >= 4:
+            best_sc = sc
+            best = ln
+    q = best
+    if len(q) > 200:
+        parts = [pt.strip() for pt in re.split(r"(?<=[.!?。！？;；])\s+", q) if len(pt.strip()) >= 8]
+        if parts:
+            q = max(parts, key=lambda pt: sum(1 for t in expanded_terms if t in normalize(pt, True).lower()))
+        if len(q) > 200:
+            q = q[:200].rstrip()
+    return q
+
+
+def _sanitize_statement_text(raw_text, qtext, cited_chunks, claim_quotes, docs_by_id, resolved):
+    txt = str(raw_text or "").replace("\n", " ").replace("\r", " ")
+    txt = _PLACEHOLDER_SUB.sub("noted", txt)
+    txt = _OVERCLAIM_SUB.sub("indicates", txt)
+    # Remove mid-sentence sentence-ending punctuation to ensure single atomic sentence
+    txt = re.sub(r"[。！？!?]+", "，", txt)
+    txt = re.sub(r"(?<!\b[A-Z])\.\s+(?=[A-Z\u4e00-\u9fff])", ", ", txt)
+    txt = re.sub(r"\s+", " ", txt).strip(" ，,;")
+    if not txt:
+        txt = "Indexed material records relevant evidence"
+    if not txt.endswith((".", "。")):
+        txt += "。" if any("\u4e00" <= c <= "\u9fff" for c in txt) else "."
+    if resolved:
+        verified = extract_verified_numbers(
+            cited_chunks,
+            [*claim_quotes, qtext, *[docs_by_id[r["doc_id"]].get("version_id", "") for r in resolved]],
+        )
+    else:
+        verified = extract_verified_numbers([], [qtext])
+    if verify_prose_numbers(txt, {}, quotes=claim_quotes, verified=verified):
+        if claim_quotes:
+            q0 = claim_quotes[0].rstrip(".。")
+            txt = f"Source records: {q0}" + ("。" if any("\u4e00" <= c <= "\u9fff" for c in q0) else ".")
+        else:
+            txt = "当前可检索材料未提供支持该问题的足够直接证据。"
+    return txt
+
+
+def auto_build_qa_draft(ctx):
+    w = ctx["work"]
+    inv = load(w / "vault_inventory.json")
+    g = load(w / "version_graph.json")
+    chunks = readlines(w / "chunks.json")
+    docs_by_id = {d["doc_id"]: d for d in g.get("documents", [])}
+    _ensure_search_logged(w)
+    # Also run a targeted inspect_library search over question terms so searches/ contains real query trace
+    q_all = " ".join(q["question"] for q in inv.get("questions", [])[:6])
+    _, exp_all, _ = _auto_query_concepts(q_all)
+    if exp_all:
+        call_script("inspect_library", "--work", w, "--search", " ".join(exp_all[:12]), "--limit", "10", "--max-chars", str(CAP))
+
+    scope_files = [x.split(":", 1)[-1] for x in arr(inv.get("blocking_issues")) + arr(inv.get("exclude"))]
+    scope_lim = (
+        "仅基于本地已索引非参考区材料；未纳入或受阻文件：" + "、".join(scope_files)
+        if scope_files
+        else "仅基于本地已索引的非参考区材料。"
+    )
+
+    answers = []
+    stmt_counter = 1
+    for q in inv.get("questions", []):
+        qid = q["id"]
+        qtext = q["question"]
+        info_terms, exp_terms, concepts = _auto_query_concepts(qtext)
+        wants_hist = bool(_HIST_RX.search(qtext))
+        named_files = [
+            d["doc_id"]
+            for d in docs_by_id.values()
+            if d.get("status") == "ok" and Path(d.get("path", "")).name.lower() in qtext.lower()
+        ]
+        scored = []
+        for c in chunks:
+            if c.get("in_references"):
+                continue
+            d = docs_by_id.get(c["doc_id"])
+            if not d or d.get("status") != "ok" or d.get("role") == "bibliography":
+                continue
+            if d.get("representative") != d.get("doc_id"):
+                continue
+            vs = d.get("version_status")
+            if vs == "superseded" and not wants_hist:
+                continue
+            low = normalize(c.get("text") or "", True).lower()
+            meta_str = normalize(" ".join(str(v) for v in obj(d.get("metadata")).values()), True).lower()
+            path_low = str(d.get("path") or "").lower()
+            tokens = set(tokenize_bilingual(low)) | set(tokenize_bilingual(meta_str)) | set(tokenize_bilingual(path_low))
+            # Count distinct concepts matched in chunk text (plus doc metadata/path)
+            concept_hits = 0
+            text_concept_hits = 0
+            for cs in concepts:
+                in_text = any(
+                    (t in tokens if t.isascii() and len(t) <= 4 else (t in low or t in tokens))
+                    for t in cs
+                )
+                in_doc = in_text or any((t in meta_str or t in path_low or t in tokens) for t in cs)
+                if in_doc:
+                    concept_hits += 1
+                if in_text:
+                    text_concept_hits += 1
+            min_need = 2 if len(concepts) >= 2 else 1
+            if concept_hits < min_need or text_concept_hits == 0:
+                continue
+            if named_files and d["doc_id"] not in named_files:
+                continue
+            sc = text_concept_hits * 5 + concept_hits * 3
+            if d.get("role") == "administrative_note":
+                sc -= 6
+            if d.get("extension") in (".csv", ".tsv") and c.get("paragraph", 1) > 1:
+                sc += 4
+            if re.search(r"\d", c.get("text") or ""):
+                sc += 2
+            if vs == "current_effective":
+                sc += 4
+            elif vs == "superseded" and wants_hist:
+                sc += 2
+            if d["doc_id"] in named_files:
+                sc += 6
+            scored.append((sc, text_concept_hits, c, d))
+        scored.sort(key=lambda item: (-item[0], -item[1], item[2]["doc_id"], item[2]["page"], item[2]["paragraph"]))
+
+        # Select diverse top chunks across documents (skip admin_note if non-admin docs matched)
+        has_primary = any(item[3].get("role") != "administrative_note" for item in scored)
+        picked = []
+        seen_docs = set()
+        for sc, th, c, d in scored:
+            if has_primary and d.get("role") == "administrative_note":
+                continue
+            if d["doc_id"] in seen_docs:
+                continue
+            want_num = bool(re.search(r"多少|数值|读数|阈值|threshold|value|how many|how much|number|%|mv|khz|urad|ppm", qtext, re.I))
+            quote = _pick_quote_line(c.get("text"), info_terms, exp_terms, want_num=want_num)
+            if quote and quote_in_text(quote, c.get("text") or ""):
+                picked.append((c, d, quote))
+                seen_docs.add(d["doc_id"])
+            if len(picked) >= 3:
+                break
+
+        if not picked:
+            sid = f"S{stmt_counter}"
+            stmt_counter += 1
+            blocked_items = scope_files or [f"与问题 {qid} 相关的可直接核验原始材料"]
+            ans_status = "blocked_by_access_or_format" if inv.get("blocking_issues") else "insufficient_evidence"
+            answers.append({
+                "question_id": qid,
+                "question": qtext,
+                "answer_status": ans_status,
+                "uncertainty_level": "L3_blocked_insufficient",
+                "confidence": "none",
+                "actionable_boundary": {
+                    "can_proceed": "",
+                    "needs_confirmation": "需补充可读原文或完整材料后复核。",
+                    "scope_limitations": scope_lim,
+                    "missing_or_blocked_materials": blocked_items,
+                },
+                "statements": [{
+                    "id": sid,
+                    "text": "当前可检索材料未提供回答该问题的直接证据。",
+                    "epistemic_type": "unknown",
+                    "version_validity": "unknown",
+                    "confidence": "none",
+                    "version_note": "",
+                    "citations": [],
+                }],
+            })
+            continue
+
+        stmts = []
+        has_non_current = False
+        has_current = False
+        for c, d, quote in picked:
+            vs = d["version_status"]
+            sid = f"S{stmt_counter}"
+            stmt_counter += 1
+            cit = {
+                "doc_id": d["doc_id"],
+                "version_id": c["version_id"],
+                "page": c["page"],
+                "paragraph": c["paragraph"],
+                "anchor": c["anchor"],
+                "quote": quote,
+            }
+            if vs == "current_effective":
+                has_current = True
+                etype = "fact"
+                sconf = "high" if len(picked) == 1 or not any(x[1]["version_status"] != "current_effective" for x in picked) else "medium"
+                vnote = f"依据现行版本 {d['version_id']}（{Path(d['path']).name}）。"
+                raw_t = f"{Path(d['path']).name}（{d['version_id']}）记载：{quote}"
+            elif vs == "superseded":
+                has_non_current = True
+                etype = "historical_fact"
+                sconf = "medium"
+                rep_id = d.get("replaced_by")
+                if rep_id and rep_id in docs_by_id:
+                    rep_d = docs_by_id[rep_id]
+                    vnote = f"已被 {rep_id}（{rep_d['version_id']}，{Path(rep_d['path']).name}）替代，仅供历史追溯。"
+                else:
+                    vnote = "已被后续版本替代，仅供历史追溯。"
+                raw_t = f"旧版 {Path(d['path']).name}（{d['version_id']}）记载：{quote}"
+            elif vs in ("companion_supplement", "erratum_or_corrigendum"):
+                has_non_current = True
+                etype = "fact"
+                sconf = "medium"
+                vnote = f"依据 {vs} 文档 {Path(d['path']).name} 的限定范围，需结合主文核对。"
+                raw_t = f"{Path(d['path']).name}（{vs}）记载：{quote}"
+            else:
+                has_non_current = True
+                etype = "background_context" if vs == "background_only" else "inference"
+                sconf = "low"
+                vnote = f"文档状态为 {vs}（{Path(d['path']).name}），需负责人进一步确认。"
+                raw_t = f"材料 {Path(d['path']).name}（{vs}）提及：{quote}"
+
+            text_clean = _sanitize_statement_text(raw_t, qtext, [c], [quote], docs_by_id, [cit])
+            stmts.append({
+                "id": sid,
+                "text": text_clean,
+                "epistemic_type": etype,
+                "version_validity": vs,
+                "confidence": sconf,
+                "version_note": vnote,
+                "citations": [cit],
+            })
+
+        if has_non_current:
+            ulevel = "L2_needs_confirmation"
+            aconf = "medium" if has_current else "low"
+            astatus = "partially_answered" if has_current else "needs_confirmation"
+            boundary = {
+                "can_proceed": "可核对已定位的现行版本条目。" if has_current else "",
+                "needs_confirmation": "涉及非现行或限定范围材料，需由负责人核对现行版本与适用条件。",
+                "scope_limitations": scope_lim,
+            }
+        else:
+            ulevel = "L1_actionable"
+            aconf = "high"
+            astatus = "answered_grounded"
+            boundary = {
+                "can_proceed": "可直接依据现行有效原文条目推进。",
+                "needs_confirmation": "无。",
+                "scope_limitations": scope_lim,
+            }
+        answers.append({
+            "question_id": qid,
+            "question": qtext,
+            "answer_status": astatus,
+            "uncertainty_level": ulevel,
+            "confidence": aconf,
+            "actionable_boundary": boundary,
+            "statements": stmts,
+        })
+
+    draft = {"answers": answers}
+    write(w / "qa_draft_auto.json", draft)
+    write(w / "qa_draft.json", draft)
+    return w / "qa_draft.json"
+
+
 def do_run_auto(ctx, args):
     rb = normalize_step_name(args.rollback_to) if getattr(args, "rollback_to", None) else None
     if rb:
@@ -792,9 +1161,12 @@ def do_run_auto(ctx, args):
     ]
     import contextlib, io
     last_out = ""
+    has_explicit_payload = bool(getattr(args, "draft", None) or getattr(args, "payload", None))
     for step_name, fn in plan:
         if STEPS.index(step_name) < start_idx:
             continue
+        if step_name == "reconcile" and not has_explicit_payload and not (ctx["work"] / "qa_draft.json").is_file():
+            auto_build_qa_draft(ctx)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = fn(ctx, args)

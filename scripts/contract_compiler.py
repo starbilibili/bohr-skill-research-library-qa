@@ -74,8 +74,8 @@ def csvs(g, audit):
 downgrade = downgrade_result
 
 
-def _utf8_size(value):
-    return len(_serialize_json(value).encode("utf-8"))
+def _utf8_size(value, compact=False):
+    return len(_serialize_json(value, compact=compact).encode("utf-8"))
 
 
 def _truncate_str(text, max_len, min_len=0):
@@ -225,8 +225,25 @@ def _annotate_change_records(out, note_suffix, is_valid):
         out["change_records"] = trial["change_records"]
 
 
+def _referenced_source_keys(out):
+    refs = set()
+    for ans in arr(out.get("answers")):
+        if not isinstance(ans, dict):
+            continue
+        for st in arr(ans.get("statements")):
+            if not isinstance(st, dict):
+                continue
+            sid = str(st.get("id") or "")
+            for cit in arr(st.get("citations")):
+                if isinstance(cit, dict):
+                    refs.add((str(cit.get("doc_id") or ""), str(cit.get("anchor") or ""), sid))
+                    refs.add((str(cit.get("doc_id") or ""), "", ""))
+    return refs
+
+
 def _enforce_result_budget(result, schema, g, inv, inv_6d, output_dir, notes):
-    initial_bytes = _utf8_size(result)
+    initial_bytes = _utf8_size(result, compact=False)
+    compact_bytes = _utf8_size(result, compact=True)
     write_library_index = len(g["documents"]) > 20 or initial_bytes > RESULT_HARD_BYTES
     if output_dir is not None and write_library_index:
         write(
@@ -248,7 +265,18 @@ def _enforce_result_budget(result, schema, g, inv, inv_6d, output_dir, notes):
                 "full library index in _index/library_full.json",
                 lambda c: len(validate_against_contract(c, schema, [])) <= base_errs,
             )
-        return result, False, []
+        return result, False, [], False
+
+    if compact_bytes <= RESULT_HARD_BYTES:
+        base_errs = len(validate_against_contract(result, schema, []))
+        if write_library_index:
+            _annotate_change_records(
+                result,
+                "compact JSON lossless passthrough; full library index in _index/library_full.json",
+                lambda c: _utf8_size(c, compact=True) <= RESULT_HARD_BYTES and len(validate_against_contract(c, schema, [])) <= base_errs,
+            )
+        notes.append("compact_json_lossless")
+        return result, False, [], True
 
     if output_dir is not None:
         write(output_dir / "_index" / "result_full.json", result)
@@ -321,7 +349,7 @@ def _enforce_result_budget(result, schema, g, inv, inv_6d, output_dir, notes):
                 if _utf8_size(trial) < _utf8_size(out) and is_valid(trial):
                     out = trial
                     notes.append("compacted_key:" + k)
-                for cap in (20, 10, 5, 1, 0):
+                for cap in (20, 10, 5, 1):
                     if _utf8_size(out) <= RESULT_TARGET_BYTES:
                         break
                     trial = copy.deepcopy(out)
@@ -347,47 +375,49 @@ def _enforce_result_budget(result, schema, g, inv, inv_6d, output_dir, notes):
                 out = trial
                 notes.append("offloaded_key:" + k)
 
-    # Phase 3b: compact sources if still over budget
-    if _utf8_size(out) > RESULT_TARGET_BYTES and isinstance(out.get("sources"), list):
+    # Phase 3b: compact sources if still over budget (preserving cross-record refs & never zeroing non-empty arrays)
+    if _utf8_size(out, compact=True) > RESULT_TARGET_BYTES and isinstance(out.get("sources"), list) and out["sources"]:
         sp = prop_spec("sources")
         i_spec = obj(sp).get("items")
-        m_items = _min_int_constraint(sp, "minItems")
+        m_items = max(_min_int_constraint(sp, "minItems"), 1)
         pref = ("question_id", "statement_id", "doc_id", "version_id", "path", "page", "paragraph", "anchor", "quote")
+        refs = _referenced_source_keys(out)
+        ordered_sources = sorted(
+            out["sources"],
+            key=lambda s: (
+                0 if isinstance(s, dict) and (str(s.get("doc_id") or ""), str(s.get("anchor") or ""), str(s.get("statement_id") or "")) in refs else
+                1 if isinstance(s, dict) and (str(s.get("doc_id") or ""), "", "") in refs else 2
+            ),
+        )
         trial = copy.deepcopy(out)
-        trial["sources"] = [_slim_dict_item(x, pref, i_spec, schema, max_str=100) for x in trial["sources"]]
-        if _utf8_size(trial) < _utf8_size(out) and is_valid(trial):
+        trial["sources"] = [_slim_dict_item(x, pref, i_spec, schema, max_str=140) for x in ordered_sources]
+        if _utf8_size(trial, compact=True) < _utf8_size(out, compact=True) and is_valid(trial):
             out = trial
             compacted_fields.append("sources")
-        for cap in (40, 20, 10, 5, 1, 0):
-            if _utf8_size(out) <= RESULT_TARGET_BYTES:
+        for cap in (60, 40, 20, 10, 5, 1):
+            if _utf8_size(out, compact=True) <= RESULT_TARGET_BYTES:
                 break
-            if cap == 0 and "sources" not in req_keys:
-                trial = copy.deepcopy(out)
-                trial.pop("sources", None)
-                if is_valid(trial):
-                    out = trial
-                    compacted_fields.append("sources")
-                    break
             trial = copy.deepcopy(out)
             trial["sources"] = trial["sources"][: max(m_items, cap)]
-            if _utf8_size(trial) < _utf8_size(out) and is_valid(trial):
+            if _utf8_size(trial, compact=True) < _utf8_size(out, compact=True) and is_valid(trial):
                 out = trial
                 compacted_fields.append("sources")
 
-    # Phase 3c: compact uncertainty lists if still over budget
-    if _utf8_size(out) > RESULT_TARGET_BYTES and isinstance(out.get("uncertainty"), dict):
+    # Phase 3c: compact uncertainty lists if still over budget (never zeroing non-empty lists)
+    if _utf8_size(out, compact=True) > RESULT_TARGET_BYTES and isinstance(out.get("uncertainty"), dict):
         up = obj(_resolve_safe(prop_spec("uncertainty"), schema))
         uprops = obj(up.get("properties"))
-        for cap in (10, 3, 0):
-            if _utf8_size(out) <= RESULT_TARGET_BYTES:
+        for cap in (10, 3, 1):
+            if _utf8_size(out, compact=True) <= RESULT_TARGET_BYTES:
                 break
             trial = copy.deepcopy(out)
             changed = False
             for uk in ("conflicts", "advisory_issues", "blocking_issues", "boundaries"):
-                if isinstance(trial["uncertainty"].get(uk), list):
-                    um = _min_int_constraint(_resolve_safe(uprops.get(uk), schema) if uk in uprops else {}, "minItems")
-                    nxt = trial["uncertainty"][uk][: max(um, cap)]
-                    if len(nxt) < len(trial["uncertainty"][uk]):
+                cur_list = trial["uncertainty"].get(uk)
+                if isinstance(cur_list, list) and cur_list:
+                    um = max(_min_int_constraint(_resolve_safe(uprops.get(uk), schema) if uk in uprops else {}, "minItems"), 1)
+                    nxt = cur_list[: max(um, cap)]
+                    if len(nxt) < len(cur_list):
                         trial["uncertainty"][uk] = nxt
                         changed = True
             if changed and is_valid(trial):
@@ -395,7 +425,7 @@ def _enforce_result_budget(result, schema, g, inv, inv_6d, output_dir, notes):
                 compacted_fields.append("uncertainty")
 
     # Phase 3d: compact answers progressively if still over budget
-    if _utf8_size(out) > RESULT_TARGET_BYTES and isinstance(out.get("answers"), list):
+    if _utf8_size(out, compact=True) > RESULT_TARGET_BYTES and isinstance(out.get("answers"), list):
         ap = obj(_resolve_safe(prop_spec("answers"), schema))
         a_min = _min_int_constraint(ap, "minItems")
         a_item_spec = obj(_resolve_safe(ap.get("items"), schema)) if "items" in ap else {}
@@ -414,7 +444,7 @@ def _enforce_result_budget(result, schema, g, inv, inv_6d, output_dir, notes):
             (20, 1, 60),
             (0, 1, 40),
         ):
-            if _utf8_size(out) <= RESULT_TARGET_BYTES:
+            if _utf8_size(out, compact=True) <= RESULT_TARGET_BYTES:
                 break
             trial = copy.deepcopy(out)
             for ans in trial["answers"]:
@@ -456,19 +486,19 @@ def _enforce_result_budget(result, schema, g, inv, inv_6d, output_dir, notes):
                 out = trial
                 compacted_fields.append("answers")
 
-    # Phase 3e: final fallback trim on any oversized remaining fields
-    if _utf8_size(out) > RESULT_HARD_BYTES:
-        for k in sorted(out, key=lambda key: -_utf8_size(out[key])):
-            if _utf8_size(out) <= RESULT_HARD_BYTES:
+    # Phase 3e: final fallback trim on any oversized remaining fields (preserve >=1 element in non-empty arrays)
+    if _utf8_size(out, compact=True) > RESULT_HARD_BYTES:
+        for k in sorted(out, key=lambda key: -_utf8_size(out[key], compact=True)):
+            if _utf8_size(out, compact=True) <= RESULT_HARD_BYTES:
                 break
             if k in ("case_id", "status"):
                 continue
             ps = prop_spec(k)
-            if isinstance(out[k], list):
-                m_i = _min_int_constraint(ps, "minItems")
+            if isinstance(out[k], list) and out[k]:
+                m_i = max(_min_int_constraint(ps, "minItems"), 1)
                 trial = copy.deepcopy(out)
                 trial[k] = trial[k][:m_i]
-                if _utf8_size(trial) < _utf8_size(out) and is_valid(trial):
+                if _utf8_size(trial, compact=True) < _utf8_size(out, compact=True) and is_valid(trial):
                     out = trial
                     if k in ("answers", "sources", "uncertainty"):
                         compacted_fields.append(k)
@@ -476,16 +506,17 @@ def _enforce_result_budget(result, schema, g, inv, inv_6d, output_dir, notes):
                 m_l = _min_int_constraint(ps, "minLength")
                 trial = copy.deepcopy(out)
                 trial[k] = _truncate_str(trial[k], 120, m_l)
-                if _utf8_size(trial) < _utf8_size(out) and is_valid(trial):
+                if _utf8_size(trial, compact=True) < _utf8_size(out, compact=True) and is_valid(trial):
                     out = trial
 
+    use_compact = _utf8_size(out, compact=False) > RESULT_HARD_BYTES
     _annotate_change_records(
         out,
         "offloaded full result to _index/result_full.json and library index to _index/library_full.json",
-        is_valid,
+        lambda cand: _utf8_size(cand, compact=use_compact) <= RESULT_HARD_BYTES and is_valid(cand),
     )
     notes.append("offloaded_result_full:_index/result_full.json")
-    return out, True, unique(compacted_fields)
+    return out, True, unique(compacted_fields), use_compact
 
 
 def conflict_line(entry):
@@ -744,7 +775,7 @@ def compile_candidate(w, case, body, append, overrides, output_dir=None):
     if "uncertainty" in result:
         candidate_unc = prune_to_schema(unc, field(schema, "uncertainty"), schema)
         result["uncertainty"] = candidate_unc
-    result, offloaded, compacted_fields = _enforce_result_budget(
+    result, offloaded, compacted_fields, compact_json = _enforce_result_budget(
         result, schema, g, inv, inv_6d, output_dir, notes
     )
     errors.extend(validate_against_contract(result, schema, notes))
@@ -763,6 +794,7 @@ def compile_candidate(w, case, body, append, overrides, output_dir=None):
     return dict(
         result=result,
         offloaded=offloaded,
+        compact_json=compact_json,
         compacted_fields=compacted_fields,
         report=report,
         brief=brief,
@@ -799,10 +831,9 @@ def main():
         output_dir=o,
     )
     write(w / "candidate.json", c)
-    write(
-        o / "result.json",
-        downgrade(c["result"], c["blocking_issues"] + ["pending gates"], discover_output_contract(case)),
-    )
+    down_res = downgrade(c["result"], c["blocking_issues"] + ["pending gates"], discover_output_contract(case))
+    use_compact = bool(c.get("compact_json")) or _utf8_size(down_res, compact=False) > RESULT_HARD_BYTES
+    write(o / "result.json", down_res, compact=use_compact)
     write(
         w / "validation.json",
         dict(

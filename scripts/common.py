@@ -41,7 +41,9 @@ def uid(*values):
     return digest(json.dumps(values, ensure_ascii=False, sort_keys=True).encode())[:20]
 
 
-def _serialize_json(obj):
+def _serialize_json(obj, compact=False):
+    if compact:
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
     return json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
 
 
@@ -56,7 +58,7 @@ def load(path):
     return json.loads(Path(path).read_text("utf-8-sig"))
 
 
-def write(path, obj):
+def write(path, obj, compact=False):
     path = Path(path)
     if isinstance(obj, bytes):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -72,7 +74,7 @@ def write(path, obj):
     with tempfile.NamedTemporaryFile(
         "w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
     ) as f:
-        f.write(obj if isinstance(obj, str) else _serialize_json(obj))
+        f.write(obj if isinstance(obj, str) else _serialize_json(obj, compact=compact))
     try:
         os.chmod(f.name, 0o644)
     except OSError:
@@ -158,6 +160,13 @@ def mark(kind, quote="", comment="", color=None, tags=None, confidence="high", *
     )
 
 
+def _clean_doi(raw):
+    s = str(raw or "").strip()
+    s = re.sub(r"\s*\[(?:doi|pii|pmc)\]\s*$", "", s, flags=re.I)
+    m = re.search(r"(10\.\d{4,9}/[-._;()/:A-Z0-9]+)", s, re.I)
+    return m[1].rstrip(".,;)") if m else s
+
+
 def identifiers(text, meta):
     front = re.split(
         r"(?im)(?:^|\f)\s*(?:\d+\.?\s*)?(?:[# ]*(?:references\b|参考文献|bibliography\b|works cited))", text
@@ -165,10 +174,15 @@ def identifiers(text, meta):
     for field, pattern in [
         ("doi", r"\b(10\.\d{4,9}/[-._;()/:A-Z0-9]+)"),
         ("arxiv", r"\barxiv\s*:?\s*(\d{4}\.\d{4,5}(?:v\d+)?|[a-z.-]+/\d{7}(?:v\d+)?)"),
+        ("pmid", r"\bpmid\s*[:#]?\s*(\d{5,10})\b"),
+        ("pmcid", r"\b(PMC\d{4,10})\b"),
+        ("issn", r"\bissn\s*[:#]?\s*(\d{4}-[\dX]{4})\b"),
+        ("isbn", r"\bisbn(?:1[03])?\s*[:#]?\s*([\dXx-]{10,17})\b"),
     ]:
         hit = re.search(pattern, front, re.I)
         if hit and not meta.get(field):
-            meta[field] = hit[1].rstrip(".,;)")
+            val = hit[1].rstrip(".,;)")
+            meta[field] = val.upper() if field == "pmcid" else val
 
 
 def local(tag):
@@ -177,32 +191,120 @@ def local(tag):
 
 def xmlmeta(root):
     meta = {}
+    authors = []
+    affiliations = []
+    keywords = []
+    grants = []
+    conflicts = []
+    journal_title = ""
+    article_title = ""
+    pub_parts = []
+
+    def txt(node):
+        return " ".join(" ".join(node.itertext()).split())
+
     for el in root.iter():
-        key = local(el.tag).lower()
-        key = {
-            "creator": "author",
-            "creators": "author",
-            "date": "date",
-            "creationdate": "created",
-            "publicationyear": "year",
-            "identifier": "identifier",
-            "subject": "subject",
-        }.get(key, key)
-        if key in (
-            "title",
-            "author",
-            "year",
-            "doi",
-            "created",
-            "date",
-            "subject",
-            "identifier",
-            "keywords",
-            "publisher",
-        ):
-            value = " ".join(" ".join(el.itertext()).split())
-            if value:
-                meta.setdefault(key, value)
+        raw_tag = local(el.tag).lower()
+        if raw_tag in ("articletitle", "article-title") and not article_title:
+            v = txt(el)
+            if v:
+                article_title = v
+        elif raw_tag in ("journal-title", "isoabbreviation") and not journal_title:
+            v = txt(el)
+            if v:
+                journal_title = v
+        elif raw_tag == "journal":
+            for ch in el:
+                if local(ch.tag).lower() == "title" and not journal_title:
+                    journal_title = txt(ch)
+        elif raw_tag == "author":
+            ln = next((txt(c) for c in el if local(c.tag).lower() in ("lastname", "surname") and txt(c)), "")
+            fn = next((txt(c) for c in el if local(c.tag).lower() in ("forename", "given-names", "initials") and txt(c)), "")
+            cn = next((txt(c) for c in el if local(c.tag).lower() in ("collectivename", "name") and txt(c)), "")
+            name = " ".join(p for p in (fn, ln) if p) or cn
+            if name:
+                authors.append(name)
+            elif not list(el):
+                v = txt(el)
+                if v:
+                    authors.append(v)
+        elif raw_tag == "contrib" and el.attrib.get("contrib-type", "author") == "author":
+            for sub in el.iter():
+                if local(sub.tag).lower() in ("name", "string-name"):
+                    sn = next((txt(c) for c in sub if local(c.tag).lower() == "surname" and txt(c)), "")
+                    gn = next((txt(c) for c in sub if local(c.tag).lower() == "given-names" and txt(c)), "")
+                    name = " ".join(p for p in (gn, sn) if p) or txt(sub)
+                    if name:
+                        authors.append(name)
+                    break
+        elif raw_tag in ("affiliation", "aff") and txt(el):
+            affiliations.append(txt(el))
+        elif raw_tag in ("pmid", "issn", "isbn", "elocation-id") and txt(el):
+            meta.setdefault("doi" if raw_tag == "elocation-id" and "10." in txt(el) else raw_tag, txt(el))
+        elif raw_tag in ("articleid", "article-id"):
+            idtype = (el.attrib.get("IdType") or el.attrib.get("pub-id-type") or "").lower()
+            v = txt(el)
+            if v:
+                if idtype == "doi":
+                    meta.setdefault("doi", _clean_doi(v))
+                elif idtype == "pmc":
+                    meta.setdefault("pmcid", v if v.upper().startswith("PMC") else "PMC" + v)
+                elif idtype == "pmid":
+                    meta.setdefault("pmid", v)
+        elif raw_tag in ("pubdate", "pub-date"):
+            y = next((txt(c) for c in el if local(c.tag).lower() == "year" and txt(c)), "")
+            m = next((txt(c) for c in el if local(c.tag).lower() == "month" and txt(c)), "")
+            d = next((txt(c) for c in el if local(c.tag).lower() == "day" and txt(c)), "")
+            if y and re.match(r"\d{4}", y):
+                meta.setdefault("year", y[:4])
+                pub_parts.append("-".join(p for p in (y, m, d) if p))
+        elif raw_tag in ("grantid", "funding-source", "award-id") and txt(el):
+            grants.append(txt(el))
+        elif raw_tag in ("conflictofintereststatement", "coistatement") and txt(el):
+            conflicts.append(txt(el))
+        elif raw_tag == "fn" and "conflict" in (el.attrib.get("fn-type") or "").lower() and txt(el):
+            conflicts.append(txt(el))
+        elif raw_tag in ("keyword", "kwd") and txt(el):
+            keywords.append(txt(el))
+        else:
+            key = {
+                "creator": "author",
+                "creators": "author",
+                "date": "date",
+                "creationdate": "created",
+                "publicationyear": "year",
+                "identifier": "identifier",
+                "subject": "subject",
+            }.get(raw_tag, raw_tag)
+            if key in ("title", "author", "year", "doi", "created", "date", "subject", "identifier", "keywords", "publisher"):
+                if key == "title" and journal_title and txt(el) == journal_title:
+                    continue
+                v = txt(el)
+                if v:
+                    meta.setdefault(key, v)
+
+    if article_title:
+        meta["title"] = article_title
+    if journal_title:
+        meta.setdefault("venue", journal_title)
+    if authors:
+        meta["authors"] = list(dict.fromkeys(authors))
+    if affiliations:
+        meta["affiliation"] = "; ".join(dict.fromkeys(affiliations))
+    if keywords and "keywords" not in meta:
+        meta["keywords"] = list(dict.fromkeys(keywords))
+    if grants:
+        meta["funding"] = "; ".join(dict.fromkeys(grants))
+    if conflicts:
+        meta["competing_interests"] = "; ".join(dict.fromkeys(conflicts))
+    if pub_parts and "published_date" not in meta:
+        meta["published_date"] = pub_parts[0]
+    if meta.get("date") and not meta.get("published_date"):
+        meta["published_date"] = meta["date"]
+    if meta.get("year"):
+        meta["year"] = str(meta["year"]).strip()[:4]
+    elif meta.get("published_date") and re.match(r"\d{4}", meta["published_date"]):
+        meta["year"] = meta["published_date"][:4]
     identifiers(meta.get("identifier", ""), meta)
     return meta
 
@@ -708,10 +810,18 @@ def ris_records(text):
         "A1": "authors",
         "PY": "year",
         "Y1": "year",
+        "DA": "published_date",
         "JO": "venue",
         "JF": "venue",
         "T2": "venue",
         "DO": "doi",
+        "SN": "issn",
+        "AD": "affiliation",
+        "AB": "abstract",
+        "N2": "abstract",
+        "AN": "pmid",
+        "C2": "pmcid",
+        "UR": "url",
         "L1": "file",
         "ID": "alias",
     }
@@ -721,17 +831,30 @@ def ris_records(text):
         if not match:
             continue
         tag, value = match.groups()
+        value = value.strip()
         if tag in ("TY", "ER"):
             if record:
+                if record.get("doi"):
+                    record["doi"] = _clean_doi(record["doi"])
+                if record.get("year") and not record.get("published_date"):
+                    record["published_date"] = record["year"]
+                if record.get("year"):
+                    record["year"] = str(record["year"])[:4]
                 yield str(record.get("alias", "")), record
             record = {}
-        elif tag in key_map:
+        elif tag in key_map and value:
             key = key_map[tag]
-            if key == "authors":
+            if key in ("authors", "affiliation"):
                 record.setdefault(key, []).append(value)
             else:
                 record.setdefault(key, value)
     if record:
+        if record.get("doi"):
+            record["doi"] = _clean_doi(record["doi"])
+        if record.get("year") and not record.get("published_date"):
+            record["published_date"] = record["year"]
+        if record.get("year"):
+            record["year"] = str(record["year"])[:4]
         yield str(record.get("alias", "")), record
 
 
@@ -745,20 +868,30 @@ def tagged_records(text, ext):
             "J": "venue",
             "R": "doi",
             "K": "keywords",
+            "@": "issn",
+            "+": "affiliation",
+            "X": "abstract",
+            "U": "url",
             ">": "file",
             "F": "alias",
         }
     else:
         pattern = r"^([A-Z0-9]{2,4})\s*-\s*(.+)"
         mapping = {
-            "PMID": "alias",
+            "PMID": "pmid",
             "TI": "title",
             "AU": "authors",
             "FAU": "full_authors",
-            "DP": "year",
+            "DP": "published_date",
             "JT": "venue",
-            "AID": "doi",
-            "LID": "doi",
+            "AID": "aid",
+            "LID": "lid",
+            "IS": "issn",
+            "PMC": "pmcid",
+            "AD": "affiliation",
+            "AB": "abstract",
+            "GR": "funding",
+            "COIS": "competing_interests",
             "OT": "keywords",
         }
     record = {}
@@ -768,14 +901,27 @@ def tagged_records(text, ext):
             if record:
                 if "full_authors" in record:
                     record["authors"] = record.pop("full_authors")
+                if record.get("pmid") and not record.get("alias"):
+                    record["alias"] = record["pmid"]
+                if record.get("published_date") and not record.get("year"):
+                    ym = re.search(r"((?:19|20)\d{2})", str(record["published_date"]))
+                    if ym:
+                        record["year"] = ym[1]
+                if record.get("doi"):
+                    record["doi"] = _clean_doi(record["doi"])
                 yield str(record.get("alias", "")), record
                 record = {}
         if match and match[1] in mapping:
-            name, value = mapping[match[1]], match[2]
-            if name in ("authors", "full_authors", "keywords"):
+            name, value = mapping[match[1]], match[2].strip()
+            if name in ("authors", "full_authors", "keywords", "affiliation", "funding"):
                 record.setdefault(name, []).append(value)
+            elif name in ("aid", "lid"):
+                if re.search(r"10\.\d{4,9}/", value):
+                    record.setdefault("doi", _clean_doi(value))
+                elif re.search(r"\bPMC\d+", value, re.I):
+                    record.setdefault("pmcid", re.search(r"(PMC\d+)", value, re.I)[1].upper())
             elif name != "doi" or re.search(r"10\.\d{4,9}/", value):
-                record.setdefault(name, value)
+                record.setdefault(name, _clean_doi(value) if name == "doi" else value)
 
 
 def normalize(s, join=False):
@@ -1075,25 +1221,141 @@ def extract_pdf(path, stdlib_only=False):
     )
 
 
+CSL_TYPES = {
+    "article", "article-journal", "article-magazine", "article-newspaper",
+    "paper-conference", "chapter", "book", "report", "thesis", "manuscript", "webpage",
+}
+
+
+def is_csl_json(val):
+    items = val if isinstance(val, list) else [val] if isinstance(val, dict) else []
+    if not items or not all(isinstance(x, dict) for x in items):
+        return False
+    hits = 0
+    for x in items[:5]:
+        if x.get("type") in CSL_TYPES or any(k in x for k in ("issued", "container-title", "DOI", "ISSN", "PMID", "PMCID")):
+            hits += 1
+        elif isinstance(x.get("author"), list) and x["author"] and isinstance(x["author"][0], dict) and ("family" in x["author"][0] or "literal" in x["author"][0]):
+            hits += 1
+    return hits > 0
+
+
+def csl_records(val):
+    items = val if isinstance(val, list) else [val] if isinstance(val, dict) else []
+    out = []
+    for x in items:
+        if not isinstance(x, dict):
+            continue
+        rec = {}
+        if x.get("id") or x.get("citation-key"):
+            rec["alias"] = str(x.get("citation-key") or x.get("id"))
+        if x.get("title"):
+            rec["title"] = str(x["title"]).strip()
+        if x.get("container-title"):
+            rec["venue"] = str(x["container-title"]).strip()
+        auths = []
+        for a in arr(x.get("author")):
+            if isinstance(a, dict):
+                nm = a.get("literal") or " ".join(p for p in (a.get("given"), a.get("family")) if p)
+                if nm:
+                    auths.append(nm.strip())
+            elif isinstance(a, str) and a.strip():
+                auths.append(a.strip())
+        if auths:
+            rec["authors"] = auths
+        issued = obj(x.get("issued"))
+        dps = arr(issued.get("date-parts"))
+        if dps and isinstance(dps[0], list) and dps[0]:
+            parts = [str(p) for p in dps[0] if p is not None]
+            if parts:
+                rec["year"] = parts[0][:4]
+                rec["published_date"] = "-".join(parts)
+        elif issued.get("raw"):
+            ym = re.search(r"((?:19|20)\d{2})", str(issued["raw"]))
+            if ym:
+                rec["year"] = ym[1]
+            rec["published_date"] = str(issued["raw"])
+        for ck, rk in (("DOI", "doi"), ("doi", "doi"), ("ISSN", "issn"), ("ISBN", "isbn"), ("PMID", "pmid"), ("PMCID", "pmcid"), ("abstract", "abstract"), ("URL", "url")):
+            if x.get(ck):
+                rec.setdefault(rk, _clean_doi(x[ck]) if rk == "doi" else str(x[ck]).strip())
+        if rec:
+            out.append(rec)
+    return out
+
+
 class Article(HTMLParser):
     def __init__(self):
         super().__init__()
         self.skip = 0
+        self.in_title = False
+        self.title_parts = []
+        self.meta = {}
         self.items = []
 
     def handle_starttag(self, tag, attrs):
         if tag in ("script", "style"):
             self.skip += 1
+        elif tag == "title":
+            self.in_title = True
+        elif tag == "meta":
+            ad = {k.lower(): (v or "") for k, v in attrs}
+            name = (ad.get("name") or ad.get("property") or "").lower()
+            val = ad.get("content", "").strip()
+            if name and val:
+                mapped = {
+                    "author": "authors",
+                    "citation_author": "authors",
+                    "dc.creator": "authors",
+                    "citation_title": "title",
+                    "dc.title": "title",
+                    "citation_doi": "doi",
+                    "citation_arxiv_id": "arxiv",
+                    "citation_pmid": "pmid",
+                    "citation_issn": "issn",
+                    "citation_isbn": "isbn",
+                    "citation_publication_date": "published_date",
+                    "citation_date": "published_date",
+                    "dc.date": "published_date",
+                    "citation_journal_title": "venue",
+                    "citation_author_institution": "affiliation",
+                }.get(name)
+                if mapped == "authors":
+                    self.meta.setdefault("authors", []).append(val)
+                elif mapped:
+                    self.meta.setdefault(mapped, _clean_doi(val) if mapped == "doi" else val)
         if tag in ("p", "li", "tr", "br", "h1", "h2", "h3", "div"):
             self.items.append("\n\n")
 
     def handle_endtag(self, tag):
         if tag in ("script", "style"):
             self.skip = max(0, self.skip - 1)
+        elif tag == "title":
+            self.in_title = False
 
     def handle_data(self, data):
-        if not self.skip:
+        if self.in_title:
+            self.title_parts.append(data)
+        elif not self.skip:
             self.items.append(data)
+
+
+def _tex_meta(text):
+    meta = {}
+    front = re.split(r"(?m)^\\(?:section|bibliography)\b|\\begin\{thebibliography\}", text, maxsplit=1)[0]
+    for cmd, key in (("title", "title"), ("author", "authors"), ("date", "published_date"), ("thanks", "funding")):
+        m = re.search(rf"\\{cmd}\*?\s*\{{([^{{}}]+(?:\{{[^{{}}]*\}}[^{{}}]*)*)\}}", front)
+        if m:
+            val = re.sub(r"\\(?:and|thanks\{[^}]*\}|textbf|emph)\s*", ", ", m[1])
+            val = re.sub(r"[{}]", "", val)
+            val = re.sub(r"\s+", " ", val).strip(" ,")
+            if val:
+                meta[key] = val
+    if meta.get("published_date"):
+        ym = re.search(r"((?:19|20)\d{2})", meta["published_date"])
+        if ym:
+            meta["year"] = ym[1]
+    identifiers(front, meta)
+    return meta
 
 
 def parse_structured_doc(path, raw_bytes):
@@ -1115,6 +1377,15 @@ def parse_structured_doc(path, raw_bytes):
         if ext in (".htm", ".html"):
             parser = Article()
             parser.feed(text)
+            meta = parser.meta
+            if parser.title_parts and not meta.get("title"):
+                tval = " ".join(" ".join(parser.title_parts).split())
+                if tval:
+                    meta["title"] = tval
+            if meta.get("published_date") and not meta.get("year"):
+                ym = re.search(r"((?:19|20)\d{2})", str(meta["published_date"]))
+                if ym:
+                    meta["year"] = ym[1]
             text = "".join(parser.items)
         elif ext == ".xml":
             tree = ET.fromstring(text)
@@ -1123,6 +1394,10 @@ def parse_structured_doc(path, raw_bytes):
         elif ext == ".bib":
             rows = list(bib_entries(text))
             for r in rows:
+                if r.get("doi"):
+                    r["doi"] = _clean_doi(r["doi"])
+                if r.get("eprint") and not r.get("arxiv"):
+                    r["arxiv"] = r["eprint"]
                 r["attachments"] = []
                 for part in (r.get("file") or "").split(";"):
                     part = re.sub(r":[\w.+-]+/[\w.+-]+$", "", part.strip())
@@ -1140,9 +1415,16 @@ def parse_structured_doc(path, raw_bytes):
                 if ext == ".json"
                 else yaml(text)
             )
-            rows = arr(v) or [obj(v)]
-            if isinstance(v, dict):
-                meta = {k: v[k] for k in ("title", "year", "authors", "version", "doi", "arxiv") if v.get(k)}
+            if is_csl_json(v):
+                rows = csl_records(v)
+                if rows:
+                    r0 = rows[0]
+                    meta = {k: r0[k] for k in ("title", "year", "published_date", "authors", "doi", "issn", "isbn", "pmid", "pmcid", "venue") if r0.get(k)}
+                    meta["csl_json"] = True
+            else:
+                rows = arr(v) or [obj(v)]
+                if isinstance(v, dict):
+                    meta = {k: v[k] for k in ("title", "year", "published_date", "authors", "version", "doi", "arxiv", "pmid", "pmcid", "issn", "isbn", "funding", "competing_interests", "affiliation") if v.get(k)}
         elif ext in (".md", ".markdown", ".txt", ".tex"):
             match = re.match(r"^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?=\r?\n|$)", text, re.S)
             if match:
@@ -1151,6 +1433,9 @@ def parse_structured_doc(path, raw_bytes):
                 except ValueError:
                     notes.append("invalid_frontmatter")
                 text = "\n" * match[0].count("\n") + text[match.end() :]
+            if ext == ".tex":
+                for tk, tv in _tex_meta(text).items():
+                    meta.setdefault(tk, tv)
             text = "\f".join("\n".join(prose_lines(page)) for page in text.split("\f"))
     pages = [(i, p.splitlines()) for i, p in enumerate(text.split("\f"), 1)]
     return dict(

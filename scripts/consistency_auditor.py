@@ -133,7 +133,12 @@ def check(w, o, case_path):
             compacted = set(arr(rebuilt.get("compacted_fields")))
             require(bool(c.get("offloaded", False)) == bool(rebuilt.get("offloaded", False)), "offload flag mismatch")
             require(arr(c.get("compacted_fields")) == arr(rebuilt.get("compacted_fields")), "compacted fields mismatch")
-            require(len(_serialize_json(result).encode("utf-8")) <= 72000, "result size exceeds 72000 bytes")
+            use_compact = bool(c.get("compact_json"))
+            require(
+                len(_serialize_json(result, compact=use_compact).encode("utf-8")) <= 72000
+                and len((o / "result.json").read_bytes()) <= 72000,
+                "result size exceeds 72000 bytes",
+            )
             full_result = None
             if rebuilt.get("offloaded"):
                 full_path = o / "_index" / "result_full.json"
@@ -263,7 +268,8 @@ def check(w, o, case_path):
             result = {"case_id": obj(c).get("case_id")}
     final = downgrade(result, issues, schema) if issues else result
     post_errors = validate_against_contract(final, schema, [])
-    write(o / "result.json", final)
+    final_compact = bool(obj(c).get("compact_json")) or len(_serialize_json(final, compact=False).encode("utf-8")) > 72000
+    write(o / "result.json", final, compact=final_compact)
     report = dict(
         status="partial" if issues else "complete",
         gates=gates,

@@ -139,7 +139,7 @@ def extract_case(case, task=""):
     return qs, sorted(set(declared))
 
 
-def scan(root, controls, exclude):
+def scan(root, controls, exclude, start_dir=None):
     files = []
     dirs = []
     blocks = []
@@ -149,6 +149,8 @@ def scan(root, controls, exclude):
         rel = path.relative_to(root).as_posix()
         if rel != "." and rel in exclude:
             notes.append("excluded:" + rel)
+            return
+        if path in controls:
             return
         try:
             info = path.lstat()
@@ -195,7 +197,7 @@ def scan(root, controls, exclude):
         if row["status"] != "ok":
             (notes if row["status"] == "skipped_os_noise" else blocks).append(row["status"] + ":" + rel)
 
-    walk(root)
+    walk(start_dir or root)
     return files, dirs, blocks, notes
 
 
@@ -208,7 +210,7 @@ def header(meta, ls):
         ):
             break
         m = re.match(
-            r"^\s*[#* ]*(Title|Authors?|Year|Published online|Version|DOI|arXiv|Status|Type|标题|作者|年份|版本|状态)\s*[:：]\s*[* ]*(.+?)\s*$",
+            r"^\s*[#* ]*(Title|Authors?|Year|Published online|Published(?: Date)?|Publication Date|Indexed(?: Date)?|Version|DOI|arXiv|PMID|PMCID|ISSN|ISBN|Affiliation|Funding|Grant|Competing Interests|Conflicts?|Limitations|Gaps|Status|Type|标题|作者|年份|出版日期|索引日期|机构|基金|利益冲突|缺口|版本|状态)\s*[:：]\s*[* ]*(.+?)\s*$",
             line,
             re.I,
         )
@@ -217,6 +219,21 @@ def header(meta, ls):
             key = {
                 "author": "authors",
                 "published online": "year",
+                "published": "published_date",
+                "published date": "published_date",
+                "publication date": "published_date",
+                "出版日期": "published_date",
+                "indexed": "indexed_date",
+                "indexed date": "indexed_date",
+                "索引日期": "indexed_date",
+                "grant": "funding",
+                "基金": "funding",
+                "conflict": "competing_interests",
+                "conflicts": "competing_interests",
+                "利益冲突": "competing_interests",
+                "机构": "affiliation",
+                "limitations": "gaps",
+                "缺口": "gaps",
                 "标题": "title",
                 "作者": "authors",
                 "年份": "year",
@@ -228,7 +245,11 @@ def header(meta, ls):
                 value = value[:4]
             evidence.append(dict(field=key, value=value, excerpt=line))
             data.setdefault(key, value)
+            if key == "published_date" and "year" not in data and re.match(r"\d{4}", value):
+                data.setdefault("year", value[:4])
     for k, v in obj(meta).items():
+        if k == "csl_json":
+            continue
         key = "authors" if k == "author" else k.lower()
         if isinstance(v, (str, int, float, list, dict)) and v:
             if key == "year":
@@ -453,7 +474,26 @@ def inventory(a):
         w / "bootstrap_validation.json",
         dict(stage="pending_inventory", errors=boot_errors, notes=bootstrap_notes),
     )
+    notes = []
     controls = {case, root / "case.json", root / "task.md", task}
+    declared_set = set(declared)
+    for cname in (
+        "rubric.json", "scoring.json", "answer_key.json", "gold.json",
+        "expected_output.json", "eval_config.json", "grader.json", "expected_outputs", "rubric", "grading",
+        *arr(data.get("control_files")), *arr(data.get("excluded_controls")),
+    ):
+        if isinstance(cname, str) and cname and cname not in declared_set:
+            controls.add(root / cname)
+            if case.parent != root:
+                controls.add(case.parent / cname)
+    for mkey in ("materials_dir", "corpus_dir", "corpus_root", "docs_dir"):
+        mval = data.get(mkey) or obj(data.get("request")).get(mkey)
+        if isinstance(mval, str) and mval.strip() and a.input.resolve() == case.parent.resolve():
+            cand = (case.parent / mval.strip()).resolve()
+            if cand.is_dir() and root.resolve() in cand.parents:
+                notes.append("materials_dir:" + cand.relative_to(root.resolve()).as_posix())
+                root = cand
+                break
     norm_ex = []
     for raw_ex in a.exclude:
         ep = Path(raw_ex)
@@ -465,7 +505,8 @@ def inventory(a):
             pass
         norm_ex.append(ep.as_posix().lstrip("./") or ".")
     exclude = sorted(set(norm_ex))
-    files, dirs, blocks, notes = scan(root, controls, exclude)
+    files, dirs, blocks, notes2 = scan(root, controls, exclude)
+    notes = notes + notes2
     if not qs:
         notes.append("no_questions_extracted")
     inv = dict(
@@ -523,6 +564,8 @@ def inventory(a):
                     d[k] = parsed[k]
             if pdf:
                 d["role"] = "research_doc"
+            elif parsed["metadata"].get("csl_json"):
+                d["role"] = "bibliography"
             d["metadata"], d["header_evidence"] = header(parsed["metadata"], ls)
             if d["role"] == "bibliography":
                 inv["bibliography"].extend(dict(r, source=did) for r in parsed["records"])

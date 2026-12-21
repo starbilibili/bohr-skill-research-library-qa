@@ -1,9 +1,10 @@
 ## 好任务
 
-痛点量化：接手科研资料库时，旧规程、新规程、重复附件与修订说明常常混在一起。
-合成反例里旧版阈值 12 units 且允许跳过校准，现行版 8 units 且禁止跳过；一次错误回链就可能让下游沿用已撤回的判断。
-这项工作把交接单位缩小到每一句关键陈述：读者能定位原件、核对版本依据，并判断哪些行动可推进、哪些必须先补材料。
-即使某个目录无法枚举，团队也能看到已查范围和下一步恢复方法。
+痛点量化：接手跨版本科研档案库时，旧规程、新规程、修订勘误、重复附件与参考文献常混杂于同一目录。
+合成反例中，旧版阈值 `12 units` 且允许跳过校准，现行版 `8 units` 且禁止跳过；
+若误将旧版或参考区数字回链为现行事实，下游实验或决策会直接沿用已撤回结论。
+本 Skill 将可信交接粒度缩小到每条独立陈述（`S1..Sn`）：每句必链原件、`version_status`、四级坐标与逐字引句，并对缺证、冲突、权限与扫描边界分级拒答。
+即使目录不可枚举或部分文件损坏，交接方仍能看到已查范围、阻塞清单与可复跑恢复路径。
 
 ## 好作品
 
@@ -13,17 +14,16 @@
 python3 -B examples/run_minimal_demo.py --keep-out /tmp/s7-demo
 ```
 
-首屏 JSON 输出含 kept_dir、artifacts.result.json、artifacts.qa_report.md、summary.files=8、gates=8、rollback="verified"。
-纯标准库加 --stdlib-only；不带 --keep-out 时在临时目录运行并自动清理，--dest 仍兼容。
-Python 3.9+ 标准库可独立运行，额外 PDF 阅读器按可用性降级。正式使用从 SKILL.md 读取工单流程。
-模型负责理解问题、选证、逐句作答和解释限制；脚本负责分块、检索、核查及出包。
+首屏 JSON 输出含 `kept_dir`、`artifacts.result.json`、`artifacts.qa_report.md`、`summary.files=8`、`gates=8`、`rollback="verified"`。
+纯标准库加 `--stdlib-only`；Python 3.9+ 标准库可独立运行，外部 PDF 工具按可用性降级。
+正式工单通过单入口 `skill_runner.py run-auto` 一键完成盘点、谱系、检索、自动接地初稿、编译与 8/8 门禁（`<= 5` 步无非零报错）。
 
-1. 盘点记录目录层级、权限位、来源、SHA-256、格式与元数据，预生合法 partial 检查点与三份安全骨架。
-2. 字节相同的副本共用代表件，保留每个来源路径；行政说明、标识符和版头共同支持谱系。
-3. 段落比较突出数值和否定变动；检索默认隔离旧版与参考区，stdout 有 --max-chars 硬上限。
-4. 每条实质陈述回链到文件、版本、页、段和行，核验逐字引句与版本效力。
-5. 用可行动、需确认、缺证阻断三级回答；部分可证用 partially_answered，列缺件不虚构补全。
-6. 八项门禁重算后发布，失败保留内容及原因；可选受管副本支持指纹预检与恢复。
+1. **零摩擦盘点与多格式规范化**：不跟随软链完成 6 维盘点，向上探测父级 `case.json` 与嵌套 `materials_dir` 并隔离控制文件。
+2. **异构学术解析**：规范抽取 PubMed/JATS XML（区分 `ArticleTitle` 与刊名、剥离作者机构）、LaTeX `.tex`、HTML `<meta>`、NBIB/RIS、CSL-JSON 与 PDF 多后端降级文本。
+3. **谱系归并与差异审计**：SHA-256 副本共用代表件且保留全路径；行政表、版头与 DOI/arXiv/PMID/PMCID/ISSN/ISBN 共同支撑谱系；段落对比突出数值与否定变化，默认隔离旧版与参考/书目库。
+4. **独立陈述核验与防线**：每条陈述一句一义、多引文不连坐、含非现行引文禁标 `L1_actionable`；`verify_prose_numbers` 防止散文数字幻觉，缺证诚实输出 `unknown` 并列明缺件。
+5. **保真预算与 8 门禁放行**：`compact=True <= 72,000 B` 无损直通，超限先外置 `_index/result_full.json` 与 `_index/library_full.json` 再显着性保真（0 顶层非空数组清零）。
+6. **简报与恢复闭环**：8 项门禁重算后签发，`final_reply_brief.md <= 400 tokens`；支持受管副本事务物化与 `--rollback --verify`。
 
 Before/After 反例（合成库 `protocol_v1_superseded.md` vs `protocol_v2_current.md`）：
 
@@ -31,20 +31,18 @@ Before/After 反例（合成库 `protocol_v1_superseded.md` vs `protocol_v2_curr
 |---|---|---|
 | 漂移阈值 | 混淆取首条，把旧版 `12 units` 当现行 | 隔离 `v1`，仅引 `v2`：`Drift threshold is 8 units.` |
 | 校准规则 | 误引 `Operators may skip calibration.` | 标 `historical_fact` 并提示 `v2: may not skip` |
-| 参考区污染 | 命中参考文献 `88 units` 混入正文 | 默认隔离参考区，仅 `--include-references` 可查线索 |
+| 参考区污染 | 命中参考文献 `88 units` 混入正文 | 默认隔离参考区与 CSL-JSON 书目，仅线索可查 |
 | 缺证提问 | 强行拼凑误差分布结论 | 拒答 `insufficient_evidence` 并列缺件清单 |
 
-partial 降级示例：qa_report.md 被篡改时 Gate 6 失败，result.json 仍保留 4 条答案与 6 条引句，
-status 降为 partial，uncertainty.blocking_issues 记录逐句核验失败原因，简报按失败原因签发。
+`partial` 降级示例：`qa_report.md` 被篡改时 Gate 6 失败，`result.json` 仍保留 4 条答案与 6 条引句，状态降为 `partial`，`uncertainty.blocking_issues` 与简报诚实记录失败原因。
 
 ## 好效果
 
 **仅本地合成验证，不代表官方测试集得分。**
 
-门禁数：默认与纯标准库演练各盘点 8 个非控制文件，得 6 条谱系、4 问全覆盖、7 条陈述（含 1 条缺证说明）、
-6 条核验引句；8 项门禁全部通过，副本回滚后核对原件摘要。自检比较两种模式的计数、谱系、段落差异与引句指纹。
+本地复现门禁与指纹：默认与纯标准库演练各盘点 8 个非控制文件，得 6 条谱系、4 问全覆盖、7 条陈述、6 条核验引句；8/8 门禁全部通过，副本回滚核对原件摘要一致。
 
-对照表（本地合成配对探针，同一语料、同一正则、同一每轮首条命中预算）：
+本地合成配对探针（同一语料、同一正则、同一每轮首条命中预算）：
 
 | 指标 | 朴素基线 | 本 Skill |
 |---|---:|---:|
@@ -55,5 +53,4 @@ status 降为 partial，uncertainty.blocking_issues 记录逐句核验失败原�
 | 权限与扫描边界识别 | 1/2 | 2/2 |
 | 检索轮次与重放一致 | 9 轮，9/9 | 9 轮，9/9 |
 
-引句测试为 6 条真实摘录各配一条尾部篡改，机检拒收全部 6 条篡改；拒答按缺证查询未返回可用正文计。
-对照只衡量局部规则，不能外推至模型回答质量、真实耗时或复杂 PDF 的解析精度。
+引句测试为 6 条真实摘录各配 1 条尾部篡改，机检拒收全部 6 条篡改；上述对照仅衡量局部检索与核验规则，不外推至官方隐藏测试集或真实复杂 PDF 解析精度。
